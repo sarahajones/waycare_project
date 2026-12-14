@@ -1,0 +1,2446 @@
+---
+title: "Supplementary Information: Waycare Project 2025-2026"
+author: "Sarah Ashcroft-Jones"
+format: 
+  html:
+    toc: true
+    toc-location: left
+    toc-depth: 3
+    toc-title: "Contents"
+    embed-resources: true
+    theme: cosmo
+  pdf:
+    toc: true
+    keep-tex: true
+editor: visual
+---
+
+# Supplementary Information: WayCare Project
+
+This quarto file looks to import, explore, and analyse the data from the 2025-2026 WayCare experimental survey conducted on New York metropolitan area commuters.
+
+It reproduces the analyses of the main project but runs the code on the wider sample. Following the initial data collection period a second and extended data sampling window opened across the months of August-November 2026. This was to provide additional and increased sampling across regions and to increase the data collected for smaller subsamples such as drivers. The survey study content and measures remained constant.
+
+The extended data collection window was closed on Monday November 2^nd^ 2026. The following sections detail the reproduction of the main analyses using this extended sample to understand robustness of the effects and trends observed.
+
+The main analysis as reported in the paper focus only on the initial sample. The expanded sample is used only to test the robustness of the effects in a larger and more diverse sample.
+
+## 0.1 Script set-up
+
+```{r}
+#| echo: false
+# Create a list of the required packages:
+list.of.packages <- c(
+  "tidyverse", # for data wrangling/cleaning
+  "tigris", # for zipcodes
+  "sf", # for spatial data
+  "tidytransit", # for crosswalking zips
+  "FNN", # making weighted grid 
+  "corrr", # for correlation matrix
+  "patchwork"
+  )
+
+# check for any uninstalled packages
+new.packages <- list.of.packages[!(list.of.packages %in% 
+                                     installed.packages()[,"Package"])] 
+# install any missing packages (requires internet access)
+if(length(new.packages)) install.packages(new.packages) 
+# library all required packages
+lapply(list.of.packages, require, character.only = TRUE) 
+# tidy environment
+rm(list.of.packages, new.packages)
+
+options(tigris_use_cache = TRUE)  # cache for future use
+
+#load in data from repository
+data <- read.csv("Commuter_Preferences_Survey_November_4.csv")
+data <- data[-c(1, 2), ]
+```
+
+## 0.2 Data cleaning and wrangling
+
+```{r}
+#| echo: false
+# inital data length shows 4496
+data <- data %>%
+  filter(session_id != "TEST123") %>% # 10 test sessions removed
+  filter(session_id != "TEST12345") %>% # 1 further test session
+  filter(Status != "Survey Preview") %>% # a further 10 removed
+  filter(Finished == "True") %>% # drop a further 436
+  filter(Progress == 100) # belts and braces, 0 more dropped here
+
+# total finished = 3942
+
+data <- data %>%
+  filter(transport_used != "Walking") %>% # 190 pure walkers dropped
+  filter(work_zipcode != "I am not currently working or studying (no regular travel)") %>% # 577 dropped here
+  filter(work_zipcode != "I work from home/remotely (no regular commute or travel)") %>% # 597 full time remote no commute  dropped 
+  filter(commute_length != "") # 105 dropped here
+# Looks like final sample is 2473
+
+#remove obviously unnecessary columns
+data <- data %>%
+  select(-c( # these are not useful or have ID data
+    "StartDate", "EndDate", "Status", "IPAddress", "Progress",
+    "Finished", "RecipientFirstName", "RecipientLastName",
+    "RecipientEmail", "ExternalReference", "LocationLatitude",
+    "LocationLongitude", "DistributionChannel", "UserLanguage",
+    "session_id"
+  )) %>%
+  select(-c( # these are empty columns
+    "ranktransportOptions_19", "ranktransportOptions_20",  
+    "ranktransportOptions_21", "ranktransportOptions_22",  
+    "ranktransportOptions_23", "ranktransportOptions_24", 
+    "ranktransportOptions_25", "ranktransportOptions_26",  
+    "ranktransportOptions_27", "ranktransportOptions_28",  
+    "ranktransportOptions_29", "ranktransportOptions_30",
+    "ranktransportOptions_31", "ranktransportOptions_32",  
+    "ranktransportOptions_33", "ranktransportOptions_34",  
+    "ranktransportOptions_35", "ranktransportOptions_36"
+  ))
+
+# start cleaning specific columns
+data <- data %>% 
+  rename( # rename for legibility and dashboard
+    # metadata rename 
+    "response_ID" = "ResponseId",
+    "response_date" = "RecordedDate",
+    "response_duration" = "Duration..in.seconds.",
+    #demo questions rename
+    "home_zipcode" = "consent_and_zip_1",
+    "work_zipcode" = "work_zipcode",
+    "income_text" = "income_2_TEXT", 
+    "financial_strain" = "Financial.status",
+    "work_sector_primary" = "worksector_1",
+    "work_sector_secondary" = "worksector_2",
+    "days_in_office" = "work_local",
+    "education" = "Education",
+    "ethnicty_text" = "ethnicity.race_9_TEXT",
+    "ethnicity" = "ethnicity.race",
+    "gender_text" = "Gender_3_TEXT",
+    "gender" = "Gender",
+    "age" = "age", 
+    # app questions rename
+    "app_crowd_platform" = "app_facet_rating_1",
+    "app_crowd_train" = "app_facet_rating_2",
+    "app_crowd_car" = "app_facet_rating_3", 
+    "app_airqual_station" = "app_facet_rating_4",
+    "app_airqual_train" = "app_facet_rating_5", 
+    "app_heat_aircon" = "app_facet_rating_6", 
+    
+    #drive questions rename
+    "drive_charge_stop_return_norm" = "return_to_norm", 
+    "drive_charge_change_norm" = "change_from_norm",
+    "drive_v_subway_COVID" = "Q7",
+    "drive_v_subway_FLU" = "drive_flu", 
+    "drive_v_PATH_norm" = "drive_PATH",
+    "drive_v_subway_norm" = "drive_charge",
+    "drive_v_subway_15min_traffic" = "drive_delay_increase",
+    "drive_v_subway_10min_traffic" = "drive_delays",
+    "drive_v_empty_subway" = "drive_empty",
+    "drive_v_crowd_subway" = "driveTraffic_crowd",
+   
+     # bus questions rename
+    "free_bus_impact" = "Q63",
+    "accessAride_v_free_bus" = "Q64",
+    "free_bus_great_v_subway_great" = "Q58",
+    "free_bus_bad_v_subway_great" = "Q61",
+    "free_bus_great_v_subway_bad" = "Q62",
+    
+    # commute info rename
+    "commute_time_to_work" = "commute_time_of_day_1",
+    "commute_time_return_home" = "commute_time_of_day_2",
+    "transport_use_access_a_ride" = "ranktransportOptions_1", 
+    "transport_use_bus" = "ranktransportOptions_2", 
+    "transport_use_bike" = "ranktransportOptions_3", 
+    "transport_use_citibike" = "ranktransportOptions_4", 
+    "transport_use_drive" = "ranktransportOptions_5", 
+    "transport_use_LIRR" = "ranktransportOptions_6", 
+    "transport_use_metronorth" = "ranktransportOptions_7", 
+    "transport_use_motorbike_escooter" = "ranktransportOptions_8", 
+    "transport_use_NewHavenLine_train" = "ranktransportOptions_9", 
+    "transport_use_NJ_trains" = "ranktransportOptions_10", 
+    "transport_use_NY_ferry" = "ranktransportOptions_11", 
+    "transport_use_NY_waterway" = "ranktransportOptions_12", 
+    "transport_use_PATH" = "ranktransportOptions_13", 
+    "transport_use_rideshare" = "ranktransportOptions_14", 
+    "transport_use_SI_ferry" = "ranktransportOptions_15", 
+    "transport_use_subway" = "ranktransportOptions_16", 
+    "transport_use_taxi" = "ranktransportOptions_17",
+    "transport_use_walk" = "ranktransportOptions_18",
+    
+    # basic delay discounting rename
+    "busyNow_v_emptyNow" = "busy_empty",
+    "busyNow_v_empty5mins" = "busy_timeEmpty",
+    "busyNow_v_empty2mins" = "X2min",
+    "busyNow_v_empty1mins" = "X1min",
+    "busyNow_v_empty10mins" = "X10min",
+    "busyNow_v_empty7mins" = "X7min",
+    
+    # route change rename
+    "busy10mins_v_emptyAlt15mins" = "busy_routeChange",
+    
+    # flu/COVID delay discounting rename
+    "flu_busyNow_v_empty5mins" = "fluBusy_fluTimeEmpty",
+    "flu_busyNow_v_empty2mins" = "flu_2mins",
+    "flu_busyNow_v_empty1mins" = "flu_1min",
+    "flu_busyNow_v_empty10mins" = "flu_10min",
+    "flu_busyNow_v_empty7mins" = "flu_7min",
+    
+    # uber delay discounting rename
+    "uber_v_busySubway" = "busy_Uber",
+    "uber_v_emptySubway" = "empty_Uber",
+    "flu_uber_v_busySubway" = "fluBusy_fluUber",
+    "flu_uber_v_emptySubway" = "fluEmpty_fluUber",
+    
+    #safety through guard presence
+    "safer_guards_v_noGuards" = "guards_noGuards"
+
+      ) %>%
+  mutate( # wrangle data types
+    income_text = as.numeric(income_text),
+    days_in_office = case_when(
+     days_in_office == "0, I can always choose to work/study remotely" ~ 0, 
+      TRUE ~ as.numeric(days_in_office)
+    ), 
+    age = case_when(
+      str_starts(response_date, "2025") ~ 2025 - as.numeric(age),
+      str_starts(response_date, "2026") ~ 2026 - as.numeric(age),
+      TRUE ~ NA_real_
+    ),
+  ) %>%
+ separate_wider_delim(ethnicity, 
+                       delim = ",", 
+                       names = c("ethnicity_1", "ethnicity_2", "ethnicity_3", "ethnicity_4", "ethnicity_5", "ethnicity_6", "ethnicity_7", "ethnicity_8", "ethnicity_9"), 
+                       too_few = "align_start")
+
+# reshape data for analysis
+data <- data %>%
+  mutate(
+    #how long will people wait for a less crowded subway? 
+    subway_patience_crowdedness = case_when(
+      # will always take first subway regardless
+      busyNow_v_empty5mins == "congested_subway_now" &
+        busyNow_v_empty2mins == "congested_subway_now" &
+        busyNow_v_empty1mins == "congested_subway_now" ~ 0,
+      # will wait 1minute for an empty subway
+      busyNow_v_empty5mins == "congested_subway_now" &
+        busyNow_v_empty2mins == "congested_subway_now" &
+        busyNow_v_empty1mins == "wait_1min_empty_subway" ~ 1,
+      # will wait 2minutes for an empy subway 
+      busyNow_v_empty5mins == "congested_subway_now" &
+        busyNow_v_empty2mins == "wait_2mins_empty_subway" ~ 2,
+      # will wait 5 mins for empty subway
+      busyNow_v_empty5mins == "wait_5mins_empty_subway" &
+        busyNow_v_empty10mins == "congested_subway_now" &
+        busyNow_v_empty7mins == "congested_subway_now" ~ 3,
+      # will wait 7 ins for empty subway
+      busyNow_v_empty5mins == "wait_5mins_empty_subway" &
+        busyNow_v_empty10mins == "congested_subway_now" &
+        busyNow_v_empty7mins == "wait_7mins_empty_subway" ~ 4,
+      #will wait 10mins for empty subway 
+       busyNow_v_empty5mins == "wait_5mins_empty_subway" &
+        busyNow_v_empty10mins == "wait_10mins_empty_subway" ~ 5
+      ),
+    # willingness to change to a slower but empty route (0-1)
+    alt_route_5minslonger_empty = case_when(
+    busy10mins_v_emptyAlt15mins == "congested_subway_10min_route" ~ 0,
+    TRUE ~ 1
+    ),
+    # flu/COVID season on subway usage
+    flu_subway_patience_crowdedness = case_when(
+      #dring flu/COVID season or peaks... 
+      # will always take first subway regardless
+      flu_busyNow_v_empty5mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty2mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty1mins == "flu_congested_subway_now" ~ 0,
+      # will wait 1minute for an empty subway
+      flu_busyNow_v_empty5mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty2mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty1mins == "flu_wait_1min_empty_subway" ~ 1,
+      # will wait 2minutes for an empy subway 
+      flu_busyNow_v_empty5mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty2mins == "flu_wait_2mins_empty_subway" ~ 2,
+      # will wait 5 mins for empty subway
+      flu_busyNow_v_empty5mins == "flu_wait_5mins_empty_subway" &
+        flu_busyNow_v_empty10mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty7mins == "flu_congested_subway_now" ~ 3,
+      # will wait 7 ins for empty subway
+      flu_busyNow_v_empty5mins == "flu_wait_5mins_empty_subway" &
+        flu_busyNow_v_empty10mins == "flu_congested_subway_now" &
+        flu_busyNow_v_empty7mins == "flu_wait_7mins_empty_subway" ~ 4,
+      #will wait 10mins for empty subway 
+       flu_busyNow_v_empty5mins == "flu_wait_5mins_empty_subway" &
+        flu_busyNow_v_empty10mins == "flu_wait_10mins_empty_subway" ~ 5
+      ),
+    
+    #driving scoring - preference for driving (w/charge/flu/delay)
+    #driving versus subway (not thinking about charges)
+    drive_v_subway = case_when(
+      drive_v_crowd_subway == "drive_20mins" &
+      drive_v_empty_subway == "drive_20mins" ~ "always_drive",
+      drive_v_crowd_subway == "congested_subway_20mins" ~ "always_subway",
+      drive_v_empty_subway == "empty_subway_20mins" ~ "subway_if_uncrowded_else_drive"
+    ),
+    #driving with delays versus subway
+    drive_traffic_v_subway = case_when(
+      drive_v_subway_10min_traffic == "drive_10mins_10delay" &
+      drive_v_subway_15min_traffic == "drive_10mins_15delay" ~ "drive_despite_traffic",
+     
+      drive_v_subway_10min_traffic == "drive_10mins_10delay" &
+      drive_v_subway_15min_traffic == "congested_subway_10mins_0delay" ~ "switch_to_subway_when_traffic _increases",
+      
+      drive_v_subway_10min_traffic == "congested_subway_10mins_0delay" ~ "subway_if_any_traffic"
+    ),
+    
+    #generally will pay charge instead of public transit?
+    drive_charge_v_public_transit = case_when(
+      drive_v_PATH_norm == "drive_9" &
+        drive_v_subway_norm == "drive_9" ~ "always_drive",
+      
+      drive_v_PATH_norm == "" &
+        drive_v_subway_norm == "drive_9" ~ "always_drive",
+      
+      drive_v_PATH_norm == "drive_9" &
+        drive_v_subway_norm == "subway_2.90" ~ "subway_but_not_PATH",
+      drive_v_PATH_norm == "train_charge" &
+        drive_v_subway_norm == "drive_9" ~ "PATH_but_not_subway",
+      
+      drive_v_PATH_norm == "train_charge" &
+        drive_v_subway_norm == "subway_2.90" ~ "always_publictransit",
+      drive_v_PATH_norm == "" &
+        drive_v_subway_norm == "subway_2.90" ~ "always_publictransit"
+    ),
+    
+    drive_charge_v_flu_COVID = case_when(
+      drive_v_subway_COVID == "covid_drive_9" &
+        drive_v_subway_FLU == "flu_drive_9" ~ "always_drive",
+      drive_v_subway_COVID == "covid_subway_2.90" &
+        drive_v_subway_FLU == "flu_subway_2.90" ~ "always_subway",
+       drive_v_subway_COVID == "covid_subway_2.90" &
+        drive_v_subway_FLU == "flu_drive_9" ~ "drive_flu_only",
+       drive_v_subway_COVID == "covid_drive_9" &
+        drive_v_subway_FLU == "flu_subway_2.90" ~ "drive_COVID_only"
+    ),
+    # free bus policy investigation
+    free_bus_v_subway_options = case_when(
+    free_bus_great_v_subway_great == "Take a free MTA bus to your destination (no delays, no crowds)" &
+      free_bus_bad_v_subway_great == "Take a free MTA bus to your destination (major delays, large crowds)" ~ "free_bus_always",
+    
+    free_bus_great_v_subway_great == "Pay $3.00 for a subway to your destination (no delays, no crowds)" &
+      free_bus_great_v_subway_bad == "Pay $3.00 for a subway to your destination (major delays, large crowds)" ~"subway_always",
+    
+    
+    free_bus_great_v_subway_great == "Pay $3.00 for a subway to your destination (no delays, no crowds)" &
+      free_bus_great_v_subway_bad == "Take a free MTA bus to your destination (no delays, no crowds)" ~ "switch_to_bus_when_faster_empty",
+    
+    free_bus_great_v_subway_great == "Take a free MTA bus to your destination (no delays, no crowds)" &
+      free_bus_bad_v_subway_great == "Pay $3.00 for a subway to your destination (no delays, no crowds)" ~ "switch_to_subway_when_faster_empty"
+    )
+  )
+
+# reorder the dataset so important columns are grouped at front
+data <- data %>% 
+  select( 
+    # front load basic info
+    "response_ID", "response_date", "response_duration",
+    "home_zipcode", "work_zipcode", "commute_length",
+    "commute_time_to_work", "commute_time_return_home",
+    
+    # next the transportation information
+    "transport_used", "transport_use_access_a_ride",
+    "transport_use_bus", "transport_use_bike",
+    "transport_use_citibike", "transport_use_drive",
+    "transport_use_LIRR", "transport_use_metronorth",
+    "transport_use_motorbike_escooter",
+    "transport_use_NewHavenLine_train",
+    "transport_use_NJ_trains", "transport_use_NY_ferry",
+    "transport_use_NY_waterway", "transport_use_PATH",
+    "transport_use_rideshare", "transport_use_SI_ferry",
+    "transport_use_subway", "transport_use_taxi",
+    "transport_use_walk",
+    
+    # next the "patience" measures and other vital metrics
+    "subway_patience_crowdedness", #time and comfort
+    "alt_route_5minslonger_empty", #time and certainty
+    "flu_subway_patience_crowdedness", #time and health
+    
+    #rideshares versus subway
+    "uber_v_busySubway", # comfort and money
+    "uber_v_emptySubway",# comfort and money
+    "flu_uber_v_busySubway",# health and money
+    "flu_uber_v_emptySubway", # health and money
+    
+    # driving preferences
+    "drive_v_subway", # preference for driving V transit
+    "drive_traffic_v_subway", # switching if traffic?
+    "drive_charge_v_public_transit", #congestion charges V transit
+    "drive_charge_v_flu_COVID", #congestion V transit in flu/COVID
+    
+    "drive_charge_change_norm", # policy impact
+    "drive_charge_stop_return_norm", # lasting habits post policy
+    
+    # bus preferences
+    "free_bus_impact",
+    "accessAride_v_free_bus",
+    "free_bus_v_subway_options",
+    
+    #temp
+    "free_bus_great_v_subway_great",
+"free_bus_bad_v_subway_great",
+"free_bus_great_v_subway_bad",
+    
+    #safety
+    "safer_guards_v_noGuards",
+    
+    # app info
+    "MTA_app_usage",
+    "app_crowd_platform",
+    "app_crowd_train",
+    "app_crowd_car", 
+    "app_airqual_station",
+    "app_airqual_train", 
+    "app_heat_aircon",
+    
+    #demographics
+    "age",
+    "gender",
+    "gender_text",
+    "employment",
+    "income",
+    "income_text", 
+    "financial_strain",
+    "work_sector_primary",
+    "work_sector_secondary",
+    "days_in_office",
+    "education",
+    "ethnicity_1",
+    "ethnicity_2",
+    "ethnicity_3",
+    "ethnicity_4",
+    "ethnicity_5",
+    "ethnicity_6",
+    "ethnicity_7",
+    "ethnicty_text",
+  
+    # everything else, all the raw columns left to end
+    everything()
+    )
+  
+
+```
+
+Now that data is clean, let's look at the data spread and review what preferences emerged. Make sure to start with a clean and tidy dataset.
+
+```{r}
+#| echo: false
+data <- data %>% filter(age > 17) # 2 filtered out here
+
+#FINAL DATASET OF 2471
+
+# first drop the raw columns not needed for summary review
+data_clean <- data %>%
+  select(1:70)
+
+write_csv(data_clean, "clean_data.csv") # for dashboard building
+
+```
+
+## 0.3 Demographics
+
+The demographics of the clean extended sample:
+
+```{r}
+data_clean %>%
+  mutate(
+    gender = case_when(
+      gender == "Man" ~ 0, 
+      gender == "Woman" ~ 1, 
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  summarise(
+    mean_age = mean(age), 
+    med_age = median(age),
+    max_age = max(age),
+    min_age = min(age),
+    
+    gender_ratio = mean(gender,  na.rm = TRUE)
+  )
+
+table(data_clean$gender)
+table(data_clean$education)
+table(data_clean$employment)
+```
+
+```{r}
+unemp <- data_clean %>%
+  mutate(
+    unemp = case_when(
+      employment == "Not in paid employment (by choice) " ~ 1, 
+      employment == "Not in paid employment (looking for work)" ~ 1, 
+      employment == "Not in paid employment (unable to work due to health/personal reasons)" ~ 1, 
+      TRUE ~ 0
+    )
+  ) %>%
+  filter(unemp == 1)
+
+rm(unemp)
+```
+
+# 1.0 Descriptive Analyses
+
+The primary focus of these analyses is to understand if having additional information available to commuters regarding their transit route would be helpful in making informed and optimal transit choices in terms of public safety and preferences for time, money, and comfort.
+
+## 1.1 Application use and features
+
+Therefore, to start let's explore what people think about the use of transit apps and what information they would care about in them if provided.
+
+The below plot indicates that the overwhelming majority (\~66%) of our sample uses a local transit app (such as the MTA app), about a fifth of the sample (\~20%) use another app (such as Google Maps), and relatively few in the sample only using the station boards for information (\~8%).
+
+```{r}
+#| echo: false
+data_clean <- data_clean %>%
+  mutate(
+    MTA_app_usage = recode( MTA_app_usage,
+                            "Yes: I use a local  app (e.g. MTA App,  NJ Trains App, TrainTime) to plan my journeys and stay up to date" = "Yes, I use a local app",
+                            "Not applicable, I only drive" = "Not applicable, I only drive",
+                            "No: I use another source of information - like Google maps" = "No, I use a different app (e.g. Maps)",
+                            "No: I check the subway/bus/train stations' information boards when I arrive" = "No, I use station information boards"
+                            ),
+    MTA_app_usage = factor(MTA_app_usage, levels = c(
+      "Yes, I use a local app", "No, I use a different app (e.g. Maps)", "No, I use station information boards", "Not applicable, I only drive"
+    )
+    )
+  )
+
+ggplot(data_clean, aes(x = MTA_app_usage)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Do you use the MTA app (or similar local transit app)?") +
+  labs(y = "", x = "")
+ 
+```
+
+We then asked what information the participants would attend to if it were provided in the application of their choice. We looked to understand if people would pay attention to and use these factors to change their transit routes.
+
+For clarity in the below plot the responses are as follows:
+
+-   "Significant impact, I would likely change my travel plans"
+
+-   "Some impact, I may wait for a better option"
+
+-   "Minimal impact, but I would like knowing the information in advance"
+
+-   "No impact, I will always take the fastest option"
+
+It is clear from the plot below that, in most cases, more/additional information is seen as useful and impactful for the participants. Descriptively, the factor that seems most devisive is information about platform crowdedness, which also has a relatively high level of people for whom this would have no impact. By comparison, information about the air quality and crowdedness of the train or specific subway cars is overwhelmingly seen as useful and impactful information.
+
+```{r}
+#| echo: false
+data_clean <- data_clean %>%
+  mutate(
+    app_crowd_platform = recode(app_crowd_platform,
+                             "Significant impact, I would likely change my travel plans" =  "Significant impact",
+                             "Some impact, I may wait for a better option" = "Some impact",
+                             "Minimal impact, but I would like knowing the information in advance" = "Minimal impact",
+                             "No impact, I will always take the fastest option" = "No impact"
+    ),
+    app_crowd_platform = factor(app_crowd_platform, levels = c(
+      "Significant impact",
+      "Some impact",
+      "Minimal impact", 
+      "No impact"
+    )
+    ),
+    
+    app_crowd_train = recode(app_crowd_train,
+                             "Significant impact, I would likely change my travel plans" =  "Significant impact",
+                             "Some impact, I may wait for a better option" = "Some impact",
+                             "Minimal impact, but I would like knowing the information in advance" = "Minimal impact",
+                             "No impact, I will always take the fastest option" = "No impact"
+    ),
+    app_crowd_train = factor(app_crowd_train, levels = c(
+      "Significant impact",
+      "Some impact",
+      "Minimal impact", 
+      "No impact"
+    )
+    ),
+    
+     app_crowd_car = recode(app_crowd_car,
+                             "Significant impact, I would likely change my travel plans" =  "Significant impact",
+                             "Some impact, I may wait for a better option" = "Some impact",
+                             "Minimal impact, but I would like knowing the information in advance" = "Minimal impact",
+                             "No impact, I will always take the fastest option" = "No impact"
+    ),
+    app_crowd_car = factor(app_crowd_car, levels = c(
+      "Significant impact",
+      "Some impact",
+      "Minimal impact", 
+      "No impact"
+    )
+    ),
+    app_airqual_station = recode(app_airqual_station,
+                             "Significant impact, I would likely change my travel plans" =  "Significant impact",
+                             "Some impact, I may wait for a better option" = "Some impact",
+                             "Minimal impact, but I would like knowing the information in advance" = "Minimal impact",
+                             "No impact, I will always take the fastest option" = "No impact"
+    ),
+    app_airqual_station = factor(app_airqual_station, levels = c(
+      "Significant impact",
+      "Some impact",
+      "Minimal impact", 
+      "No impact"
+    )
+    ),
+     app_airqual_train = recode(app_airqual_train,
+                             "Significant impact, I would likely change my travel plans" =  "Significant impact",
+                             "Some impact, I may wait for a better option" = "Some impact",
+                             "Minimal impact, but I would like knowing the information in advance" = "Minimal impact",
+                             "No impact, I will always take the fastest option" = "No impact"
+    ),
+    app_airqual_train = factor(app_airqual_train, levels = c(
+      "Significant impact",
+      "Some impact",
+      "Minimal impact", 
+      "No impact"
+    )
+    ),
+     app_heat_aircon = recode(app_heat_aircon,
+                             "Significant impact, I would likely change my travel plans" =  "Significant impact",
+                             "Some impact, I may wait for a better option" = "Some impact",
+                             "Minimal impact, but I would like knowing the information in advance" = "Minimal impact",
+                             "No impact, I will always take the fastest option" = "No impact"
+    ),
+    app_heat_aircon = factor(app_heat_aircon, levels = c(
+      "Significant impact",
+      "Some impact",
+      "Minimal impact", 
+      "No impact"
+    )
+    )
+  )
+
+data_clean |>
+  pivot_longer(cols = c(app_crowd_platform, app_crowd_train, app_crowd_car, app_airqual_station, app_airqual_train, app_heat_aircon),
+               names_to = "question",
+               values_to = "answer") |>
+  filter(answer != "NA") |>
+  ggplot(aes(x = answer)) +
+  geom_bar() +
+  facet_wrap(~ question, 
+             labeller = as_labeller(c(
+               "app_airqual_station" = "Station Air Quality",
+               "app_airqual_train" = "Train Air Quality",
+               "app_crowd_car" = "Subway Car Crowdedness",
+               "app_crowd_platform" = "Platform Crowdedness", 
+               "app_crowd_train" = "Train Crowdedness",
+               "app_heat_aircon" = "Aircon/Heat on Train"
+             ))) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "", y = "") +
+  ggtitle("Would having information on this topic impact your travel plans?")
+```
+
+## 1.2 Willingness to Wait - and the impact of flu/COVID
+
+Temporal decision making patterns were initially recorded in participants using a series of discrete choice preferences that asked participants to select between a nearer and further term option. The question options were dynamic such that the choices selected influenced the next discrete choice options viewed by the participants. This is a pseudo temporal discount metric which accounts for preference for nearer but less valuable options compared with longer term but more valuable options. In this case, the value of waiting was always that the next train would be relatively empty compared with the very crowded subway that was leaving now - increasing travel comfort, for example. The end results was a scale the runs from 0-5 from least to most likely to wait for the next train that is less crowded.
+
+For example, if someone always selected to choose the crowded train now rather than wait for the empty train in a few minutes time (regardless of the specific time frame) then they scored a 0 on the willingness to wait measure. By comparison if the participant always chose to wait for the less crowded train, even as the wait time increased dynamically, they scored a 5 on the willingness to wait metric. The 5 was connected to at most a 10minute wait for the next subway but it is possible that a longer wait would also be tolerated by these individuals as they valued the comfort of a less crowded train consistently.
+
+We find that most participants, overwhelmingly, are willing to wait for the next train that is empty instead of taking the immediate and crowded train (just \~12% will always opt to take current train). More than 45% of respondents were willing to wait for at least 10minutes for an empty train that will be less crowded than the current subway.
+
+```{r}
+#| echo: false
+# plot out spread of the WTW scalein normal times
+data_clean %>%
+  mutate(
+    subway_patience_crowdedness = as.character(subway_patience_crowdedness),
+    subway_patience_crowdedness = recode(subway_patience_crowdedness,
+                            "0" = "0 - always take crowded train now",
+                            "1" = "1 - wait 1min for less crowded train",
+                            "2" = "2 - wait 2min for less crowded train",
+                            "3" = "3 - wait 5min for less crowded train",
+                            "4" = "4 - wait 7min for less crowded train",
+                            "5" = "5 - always wait for less crowded train"
+                            ),
+    subway_patience_crowdedness = factor(subway_patience_crowdedness, levels = c(
+      "0 - always take crowded train now","1 - wait 1min for less crowded train", "2 - wait 2min for less crowded train", "3 - wait 5min for less crowded train", "4 - wait 7min for less crowded train", "5 - always wait for less crowded train"
+  ))
+  )%>%
+  ggplot(., aes(x = subway_patience_crowdedness)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Willingness to wait for next train which will be less crowded?") +
+  labs(y = "", x = "")
+```
+
+Importantly, this same metric was calculated again for each participant using the same dynamic scale, but this time in the context of a public health emergency such as peak flu season or a COVID surge. The timing differences and crowdedness differences were held constant throughout the discrete choice selections, the key difference was the public health situation itself was highlighted as an airborne respiratory virus.
+
+The descriptive spread of the willingness to wait scale during flu or COVID surges is plotted below. The distribution is even more skewed to waiting longer (\~60% will now wait 10minutes or more for an empty train, compared with \~46% above), though the hold out of \~11% of those who will always take the fastest option remains.
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    flu_subway_patience_crowdedness = as.character(flu_subway_patience_crowdedness),
+    flu_subway_patience_crowdedness = recode(flu_subway_patience_crowdedness,
+                            "0" = "0 - always take crowded train now",
+                            "1" = "1 - wait 1min for less crowded train",
+                            "2" = "2 - wait 2min for less crowded train",
+                            "3" = "3 - wait 5min for less crowded train",
+                            "4" = "4 - wait 7min for less crowded train",
+                            "5" = "5 - always wait for less crowded train"
+                            ),
+    flu_subway_patience_crowdedness = factor(flu_subway_patience_crowdedness, levels = c(
+      "0 - always take crowded train now","1 - wait 1min for less crowded train", "2 - wait 2min for less crowded train", "3 - wait 5min for less crowded train", "4 - wait 7min for less crowded train", "5 - always wait for less crowded train"
+  ))
+  )%>%
+  ggplot(., aes(x = flu_subway_patience_crowdedness)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("During flu season or COVID surges, \nwillingness to wait for next train which will be less crowded?") +
+  labs(y = "", x = "")
+```
+
+Looking at the shift within individuals, we can ask to what extent people are more likely to wait for an uncrowded train in normal circumstances versus during public health events like COVID surges.
+
+Looking at the plot below, it appears that most people remained constant in their choices with a difference of 0 in their willingness to wait score in normal versus flu/COVID times (\~50%). In this way it looks like the majority of the "waiting" behavior emerges from the information about crowdedness itself, not necessarily the public health threat of flu or COVID.
+
+Importantly, there is also the possibility that people were confused/tired by the repetition of similar questions across the survey, so some of the pendulum switches (extreme changes of +5/-5) might be rooted in the survey study demands not real expected behavioral differences. However looking at the plot below it is clear that this may be a minority of participants overall (\~15%).
+
+```{r}
+#| echo: false
+# calculate the difference between the norm and COVID WTW scores
+data_clean <- data_clean %>% 
+  mutate(
+    health_impact_WTW_diff = flu_subway_patience_crowdedness - subway_patience_crowdedness
+  ) 
+
+lower <- data_clean %>% filter(data_clean$health_impact_WTW_diff <0) #n = 420
+rm(lower)
+
+data_clean %>%
+  ggplot(., aes(x = health_impact_WTW_diff)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Difference in willingness to wait for less crowded train: \nPositive values indicate more likely to wait during COVID/flu surges \nNegative values indicate less likely to wait during COVID/flu surges \nZero values indicate no within-participant change in preference") +
+  labs(y = "", x = "")
+```
+
+To understand the friction of waiting as a pure time cost as compared with a change of transit plans more broadly, we asked if people would be willing to switch to an alternative route that was uncrowded but would take 5minutes longer (a 15minute rather than a 10minute route). This mirrored the choice above - the longer time frame to achieve the goal required for a less crowded experience. However, we can see above that the vast majority of individuals would be willing to wait 5minutes to travel on a less crowded train, however, as shown below most people do not want to switch their route itself. This is important as it indicates that information about alternative routes might be less effective than indications of current route crowdedness to encourage behavior change that might redistribute passengers across trains more safely.
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    alt_route_5minslonger_empty = as.factor(alt_route_5minslonger_empty), 
+    alt_route_5minslonger_empty = recode(alt_route_5minslonger_empty,
+                            "0" = "0 - take planned but crowded 10minute route",
+                            "1" = "1 - take alternative but empty 15minute route"),
+    alt_route_5minslonger_empty = factor(alt_route_5minslonger_empty, levels = c(
+      "0 - take planned but crowded 10minute route","1 - take alternative but empty 15minute route"
+  ))
+  )%>% 
+  ggplot(., aes(x = alt_route_5minslonger_empty)) +
+  geom_bar() +
+   theme_minimal() +
+  ggtitle("Willingness to switch to a slower alternative route?") +
+  labs(y = "", x = "")
+```
+
+## 1.3 Willingness to Pay - Money, Time, and Avoiding Crowds
+
+We asked about preference for Uber usage relative to public transit options both for normal trips and for trips during flu or COVID surges. We manipulated the cost of the Uber trip to be x10 the cost of the subway, allowing the preference to include a fiscal cost to the more "luxury" option.
+
+The below plot suggests that the majority of our sample (\~73%) would prefer to take the crowded subway over a more expensive Uber.
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    uber_v_busySubway = as.factor(uber_v_busySubway), 
+    uber_v_busySubway = recode(uber_v_busySubway,
+                            "congested_subway_2.90" = "Take a crowded subway for $3",
+                            "uber_29" = "Take an Uber for $30"),
+    uber_v_busySubway = factor(uber_v_busySubway, levels = c(
+      "Take a crowded subway for $3","Take an Uber for $30"
+  ))
+  )%>% 
+  ggplot(., aes(x = uber_v_busySubway)) +
+  geom_bar() +
+   theme_minimal() +
+  ggtitle("Take a crowded subway for $3 or an Uber for $30?") +
+  labs(y = "", x = "")
+
+data_clean %>%
+  count(uber_v_busySubway) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+
+
+```
+
+When the choice was instead between an empty subway or an Uber ride for the same cost difference as above, there was a further shift towards public transit usage (now \~78%), an increase of \~5%) - highlighting the value of knowing the crowdedness of the train in advance to public transit usage and preference.
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    uber_v_emptySubway = as.factor(uber_v_emptySubway), 
+    uber_v_emptySubway = recode(uber_v_emptySubway,
+                            "empty_subway_2.90" = "Take an empty subway for $3",
+                            "uber_29" = "Take an Uber for $30"),
+    uber_v_emptySubway = factor(uber_v_emptySubway, levels = c(
+      "Take an empty subway for $3","Take an Uber for $30"
+  ))
+  )%>% 
+  ggplot(., aes(x = uber_v_emptySubway)) +
+  geom_bar() +
+   theme_minimal() +
+  ggtitle("Take an empty subway for $3 or an Uber for $30?") +
+  labs(y = "", x = "")
+
+data_clean %>%
+  count(uber_v_emptySubway) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+
+```
+
+More specifically looking at the preferences for Uber (or an equivalent rideshare app) over public transit in flu season or during COVID surges the data suggests that the preference for an Uber or rideshare option, despite the increased cost, was more popular when there was a public health event such as a COVID surge occurring, and that this was especially relevant when the subway was known to be crowded.
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    flu_uber_v_busySubway = as.factor(flu_uber_v_busySubway), 
+    flu_uber_v_busySubway = recode(flu_uber_v_busySubway,
+                            "flu_congested_subway_2.90" = "Take a crowded subway for $3",
+                            "flu_uber_29" = "Take an Uber for $30"),
+    flu_uber_v_busySubway = factor(flu_uber_v_busySubway, levels = c(
+      "Take a crowded subway for $3","Take an Uber for $30"
+  ))
+  )%>% 
+  ggplot(., aes(x = flu_uber_v_busySubway)) +
+  geom_bar() +
+   theme_minimal() +
+  ggtitle("During flu/COVID surges, \ntake a crowded subway for $3 or an Uber for $30?") +
+  labs(y = "", x = "")
+
+
+```
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    flu_uber_v_emptySubway = as.factor(flu_uber_v_emptySubway), 
+    flu_uber_v_emptySubway = recode(flu_uber_v_emptySubway,
+                            "flu_empty_subway_2.90" = "Take an empty subway for $3",
+                            "flu_uber_29" = "Take an Uber for $30"),
+    flu_uber_v_emptySubway = factor(flu_uber_v_emptySubway, levels = c(
+      "Take an empty subway for $3","Take an Uber for $30"
+  ))
+  )%>% 
+  ggplot(., aes(x = flu_uber_v_emptySubway)) +
+  geom_bar() +
+   theme_minimal() +
+  ggtitle("During flu/COVID surges, \ntake an empty subway for $3 or an Uber for $30?") +
+  labs(y = "", x = "")
+```
+
+-   Crowding alone adds \~5 percentage points to Uber choice under normal conditions (22→27%)
+
+-   Health risk alone adds \~9 percentage points even with an empty subway (22→31%)
+
+-   Health risk plus crowding together adds \~19 percentage points (22→41%), the combination is by far the strongest driver
+
+The health risk effect is much larger than the crowding effect alone, and they appear roughly additive. It suggests that during an airborne pandemic, even people who would normally tolerate a crowded subway will switch to rideshare at much higher rates, and that effect holds even when the subway isn't crowded.
+
+## 1.4 Safety and Public Transit - NYPD/National Guards
+
+To understand other aspects of safety, beyond infection risk, we asked about the preference for travelling in the presence of active duty NYPD/Nation Guard members. There is a majority preference (\~67%) for use of the subway system with NYPD or National Guard presence, but there is a significant minority that has the opposite preference.
+
+```{r}
+#| echo: false
+# presence/absence of national guard on safety
+data_clean <- data_clean %>%
+  mutate(
+    safer_guards_v_noGuards = recode(
+      safer_guards_v_noGuards, 
+      "guards_present" = "Present", 
+      "guards_absent" = "Absent"
+    ),
+    safer_guards_v_noGuards = factor(safer_guards_v_noGuards, 
+                                     levels = c("Present", "Absent"))
+  )
+
+ggplot(data_clean, aes(x = safer_guards_v_noGuards)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Prefer to ride the subway with the NYPD/National Guard present or absent?") +
+  labs(y = "", x = "")
+```
+
+## 1.5 Driving & Congestion Charge Policy Impact
+
+We then looked at driving as compared with use of public transit and preferences between the two options in relation to aspects like time in traffic and crowdedness in subways. Only those who identified driving as a form of transport they utilized were asked these questions. This resulted in a sample of N = 1050 individuals who responded to this question set.
+
+```{r}
+data_clean %>% 
+  filter(!is.na(drive_v_subway)) %>%
+  count(drive_v_subway) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+We first looked at the drivers preference for driving compared with subway use at a broad level. We asked first if individuals would prefer to drive to a destination or take a crowded subway that would take the same amount of time. If they selected a preference for driving, indicating that the subway was less preferred, a dynamic question appeared which asked if they would prefer to drive or take an uncrowded subway that would take the same amount of time. This allowed us to separate out those individuals from whom driving is always preferred from those who use driving to avoid crowdedness in the public transit system.
+
+The plot below indicates that, while the majority of drivers would always prefer to drive (\~58%), for some individuals, if the time taken is equal for both options, they will always take public transit suggesting that they may not have access to time effective transit options for their commute (\~19%). Furthermore, there is a distinct minority that appear to value to comfort of driving when subways are crowded and would opt into public transit if the transit option was known to be uncrowded (\~23%).
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    drive_v_subway = recode(
+      drive_v_subway, 
+      "always_drive" = "Always drive", 
+      "always_subway" = "Always take the subway", 
+      "subway_if_uncrowded_else_drive" = "Drive only if subway crowded"
+    ),
+    drive_v_subway = factor(drive_v_subway, 
+                                     levels = c("Always drive", "Drive only if subway crowded", "Always take the subway"))
+  ) %>%
+  filter(!is.na(drive_v_subway)) %>%
+  ggplot(., aes(x = drive_v_subway)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Prefer to drive or ride the subway when the time taken is equal?") +
+  labs(y = "", x = "")+ 
+  theme(text = element_text(family = "serif"))
+```
+
+Exploring this interplay further, we sought to understand how drivers would trade off their driving route relative to public transit alternatives when traffic was causing delays. While previous choices held the journey time constant between driving and transit options, we then asked if individuals would prefer to take a 10-minute journey by subway or to drive the 10-minute route and experience a 10-minute traffic delay (creating a total driving journey time of 20-minutes.) For these scenarios, we held the crowdedness of the subway constant to "crowded with standing room only". If individuals opted for the driving route with traffic, they were asked to complete a further binary choice between a crowded 10-minute subway journey and driving the same journey now with a 15-minute traffic delay (creating a total driving time of 25 minutes). This tried to understand the value of time versus comfort for these individuals - would they take a 150% increase on journey time to avoid a crowded subway?
+
+```{r}
+data_clean %>% 
+  filter(!is.na(drive_traffic_v_subway)) %>%
+  count(drive_traffic_v_subway) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+The plot below indicates the spread of responses - it is clear that once time begins to be lost to traffic delays that the subway becomes more attractive regardless of the crowdedness of the subway. The number of drivers who always opt for the subway once a delay is highlighted is almost double that of the plot above (now at \~39% compared to 20% prior) , where journey time was held constant and only crowdedness manipulated.
+
+```{r}
+#| echo: false
+data_clean %>%
+  mutate(
+    drive_traffic_v_subway = recode(
+      drive_traffic_v_subway, 
+      "drive_despite_traffic" = "Always drive despite traffic", 
+      "subway_if_any_traffic" = "Always take the subway if traffic", 
+      "switch_to_subway_when_traffic _increases" = "Switch to subway as traffic delay increases"
+    ),
+    drive_traffic_v_subway = factor(drive_traffic_v_subway, 
+                                     levels = c("Always drive despite traffic", "Switch to subway as traffic delay increases", "Always take the subway if traffic"))
+  ) %>%
+  filter(!is.na(drive_traffic_v_subway)) %>%
+  ggplot(., aes(x = drive_traffic_v_subway)) +
+  geom_bar() +
+   theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  ggtitle("Prefer to drive or ride a crowded subway when there is traffic on the roads?") +
+  labs(y = "", x = "")
+```
+
+Driving in NYC, specifically in relation to the newly introduced congestion charge pricing, was a specific transit-relevant policy topic of interest. The congestion charges were intended to reduce single-person vehicle use in the city, while raising funds for the MTA, and increase public transit use instead. It was specifically created to target the congestion on the roads which seems to be very salient to the driving sample in this study.
+
+The \$9.00 charge was implemented early in 2025, so the questions asked were focused on the impact the charges have had in terms of route changes for regular commutes (one metric of the policy's success) while also understanding if the changes were ones that would remain if the policy were reversed.
+
+The below plot suggests that the majority of drivers seem to have changed their routes rather than changed their overall commute in response to the congestion charges. However, a small percentage (\~3%) have stopped driving entirely by selling their vehicles, but this is a small minority only.
+
+```{r}
+#| echo: false
+# driving vars of interest 
+data_clean %>%   
+  mutate(     
+    drive_charge_change_norm = recode(drive_charge_change_norm,
+                                      "Even though I drive, my main commute was not by car so this has not impacted me" = "No: my main commute was not by car", 
+                                      "No: my driving patterns have not changed (I now pay the charges)" = "No: I now just pay the charges",
+                                      "No: my driving patterns have not changed because the charges do not affect my commute" = "No: the charges do not affect my commute",
+                                    "Somewhat: I vary my commute patterns more because the congestion charges are in place" = "Somewhat: I vary my commute patterns more",
+                                    "Yes: I have changed my driving route to avoid or reduce charges on my commute" = "Yes: I have changed my driving route",
+                                    " Yes: I have reduced the amount I drive to reduce the cost of my commute" = "Yes: I have reduced the amount I drive",
+                                    "Yes: I no longer own a car" = "Yes: I no longer own a car"     ),    
+    drive_charge_change_norm = factor(drive_charge_change_norm,                                       levels = c(
+      "No: my main commute was not by car",
+      "No: I now just pay the charges",
+      "No: the charges do not affect my commute",
+      "Somewhat: I vary my commute patterns more",
+      "Yes: I have changed my driving route",
+      "Yes: I have reduced the amount I drive",
+      "Yes: I no longer own a car"                                        ))   
+    ) %>%  
+  filter(!is.na(drive_charge_change_norm)) %>% 
+  ggplot(., aes(x = drive_charge_change_norm)) +    
+  geom_bar() +   theme_minimal() +   
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  
+  ggtitle("Did the congestion charge change your driving?") +
+  labs(y = "", x = "")
+```
+
+For those who had changed their behaviors, we also asked about the reversal of behaviors in the event that the policy would be reversed. This is of interest as it speaks to the potential for lasting behavioral shifts after short-to-medium disruption - another example of this shift would be the remote/hybrid working style that emerged during COVID lockdowns and did not dissipate fully after the lockdown eased but remained a part of the working style of many individuals.
+
+We can see below that the majority (\~74%) of this driver sub-sample would revert to their normal or previous commute patterns. This aligns with the prior figure, which suggests that most individuals continue to drive; they have just altered their driving routes to avoid charges or pay the charges if they are unavoidable.
+
+```{r}
+#| echo: false
+data_clean %>%   
+  mutate(
+    drive_charge_stop_return_norm = factor(drive_charge_stop_return_norm, levels = c("Yes", "No"))
+  ) %>%
+  filter(drive_charge_stop_return_norm != "") %>% 
+  ggplot(., aes(x = drive_charge_stop_return_norm)) +    
+  geom_bar() +   theme_minimal() +   
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  
+  ggtitle("If the current congestion charges were lifted,\nwould you return to your previous commute pattern?") +
+  labs(y = "", x = "")
+```
+
+We therefore investigated the choice preferences of all drivers in relation to the cost of the congestion charge in NYC by asking them to select between transit options, which varied in cost, such as the \$3.00 subway charge compared with a \$9.00 congestion charge for driving the same route. This does not capture all possible costs for driving which also include fuel, parking, and insurance, but it highlights the journey-specific cost differences which are of interest to the specific congestion charge policy.
+
+The plot below indicates that once the cost discrepancy is highlighted that the attractiveness of the public transit system increases (to \~55%) as compared with the prior expressions of preference which seemed to show a majority preference for driving over public transit when cost was not highlighted (previously 20%).
+
+```{r}
+#| echo: false
+data_clean %>%   
+  mutate(
+    drive_charge_v_public_transit = recode(drive_charge_v_public_transit,
+      "always_drive" = "Always drive and pay $9.00",
+      "always_publictransit" = "Always take public transit and avoid $9.00",
+      "PATH_but_not_subway" = "Drive or take PATH, but avoid subway",
+      "subway_but_not_PATH" = "Drive or take subway, but avoid PATH"
+    ),
+    drive_charge_v_public_transit = factor(drive_charge_v_public_transit, levels = c("Always drive and pay $9.00", "Drive or take PATH, but avoid subway", "Drive or take subway, but avoid PATH", "Always take public transit and avoid $9.00"))
+  ) %>%
+  filter(drive_charge_v_public_transit != "") %>% 
+  ggplot(., aes(x = drive_charge_v_public_transit)) +    
+  geom_bar() +   theme_minimal() +   
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  
+  ggtitle("Prefer to pay the $9 congestion charge or \ntake cheaper public transit alternatives?") +
+  labs(y = "", x = "")
+```
+
+We then asked about driving or taking public transit during flu seasons or COVID surges. We kept the cost difference salient but did not vary journey times or give information about public transit crowdedness in these questions.
+
+Compared with the previous plot there is a shift back towards driving during public health concerns like flu seasons or COVID surges with reliance on subways dropping to 20% to 35%. However, this change is not absolute and many would take the subway at least some if not all of the time even during COVID surges to avoid the congestion charges.
+
+```{r}
+#| echo: false
+data_clean %>%   
+  mutate(
+    drive_charge_v_flu_COVID = recode(drive_charge_v_flu_COVID,
+      "always_drive" = "Always drive during flu/COVID surges",
+      "always_subway" = "Always take public transit, even if flu/COVID surges",
+      "drive_COVID_only" = "Drive during COVID surge, else take subway",
+      "drive_flu_only" = "Drive during flu season, else take subway"
+    ),
+    drive_charge_v_flu_COVID = factor(drive_charge_v_flu_COVID, levels = c("Always drive during flu/COVID surges", "Drive during COVID surge, else take subway", "Drive during flu season, else take subway", "Always take public transit, even if flu/COVID surges"))
+  ) %>%
+  filter(drive_charge_v_flu_COVID != "") %>% 
+  ggplot(., aes(x = drive_charge_v_flu_COVID)) +    
+  geom_bar() +   theme_minimal() +   
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  
+  ggtitle("Prefer to drive and pay the $9 congestion charge or \ntake cheaper public transit alternatives during flu/COVID surges?") +
+  labs(y = "", x = "")
+```
+
+```{r}
+install.packages("ggalluvial")   # if needed
+library(ggalluvial)
+
+stage_levels <- c("Equal travel time", "Traffic delay",
+                  "Congestion charge shown", "Flu/COVID surge + charge")
+
+# Collapse every question's raw values into the same three categories
+collapse_choice <- function(x) {
+  case_when(
+    x %in% c("always_drive", "drive_despite_traffic") ~ "Drive only",
+    x %in% c("always_subway", "always_publictransit",
+             "subway_if_any_traffic") ~ "Transit only",
+    x %in% c("subway_if_uncrowded_else_drive",
+             "switch_to_subway_when_traffic _increases",
+             "PATH_but_not_subway", "subway_but_not_PATH",
+             "drive_COVID_only", "drive_flu_only") ~ "Mixed / conditional",
+    TRUE ~ NA_character_
+  )
+}
+
+# CHECK 1: any non-empty raw value the collapse doesn't recognise (should be 0 rows)
+data_clean %>%
+  select(drive_v_subway, drive_traffic_v_subway,
+         drive_charge_v_public_transit, drive_charge_v_flu_COVID) %>%
+  pivot_longer(everything()) %>%
+  filter(!is.na(value), value != "", is.na(collapse_choice(value))) %>%
+  count(name, value)
+
+flow_wide <- data_clean %>%
+  filter(drive_v_subway %in% c("always_drive", "always_subway")) %>%
+  mutate(across(c(drive_traffic_v_subway, drive_charge_v_public_transit,
+                  drive_charge_v_flu_COVID), ~ na_if(.x, ""))) %>%
+  transmute(
+    id = row_number(),
+    start_group = if_else(drive_v_subway == "always_drive",
+                          "Started as always drive", "Started as always subway"),
+    `Equal travel time`        = collapse_choice(drive_v_subway),
+    `Traffic delay`            = collapse_choice(drive_traffic_v_subway),
+    `Congestion charge shown`  = collapse_choice(drive_charge_v_public_transit),
+    `Flu/COVID surge + charge` = collapse_choice(drive_charge_v_flu_COVID)
+  )
+
+# CHECK 2: how many people have a missing stage, by starting group
+flow_wide %>%
+  group_by(start_group) %>%
+  summarise(n_group = n(),
+            n_complete = sum(complete.cases(across(all_of(stage_levels)))))
+
+flow_long <- flow_wide %>%
+  drop_na() %>%
+  pivot_longer(all_of(stage_levels), names_to = "stage", values_to = "category") %>%
+  mutate(
+    stage    = factor(stage, levels = stage_levels),
+    category = factor(category,
+                      levels = c("Drive only", "Mixed / conditional", "Transit only"))
+  )
+
+driver_flow_plot <- ggplot(flow_long,
+                           aes(x = stage, stratum = category,
+                               alluvium = id, fill = start_group)) +
+  geom_alluvium(alpha = 0.7, width = 1/4, knot.pos = 0.4) +
+  geom_stratum(width = 1/4, fill = "grey95", colour = "grey40") +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)),
+            size = 3, family = "serif") +
+  scale_x_discrete(labels = function(x) str_wrap(x, 14), expand = c(0.08, 0.08)) +
+  scale_fill_manual(values = c("Started as always drive" = "#c0392b",
+                               "Started as always subway" = "steelblue")) +
+  labs(x = "", y = "", fill = "") +
+  theme_minimal() +
+  theme(text = element_text(family = "serif"),
+        legend.position = "bottom",
+        axis.text.y = element_blank(),
+        panel.grid = element_blank())
+
+driver_flow_plot
+```
+
+```{r}
+cat_levels <- c("Drive only", "Mixed / conditional", "Transit only")
+condition_levels <- c("Equal travel time +\n no congestion charge\n (starting group)", 
+                      "Traffic delay\n (time salience)",
+                      "Congestion charge shown\n (cost salience)", 
+                      "Flu/COVID surge +\n congestion charge shown\n (health salience)")
+
+# Collapse every question's raw values into the same three categories
+collapse_choice <- function(x) {
+  case_when(
+    x %in% c("always_drive", "drive_despite_traffic") ~ "Drive only",
+    x %in% c("always_subway", "always_publictransit",
+             "subway_if_any_traffic") ~ "Transit only",
+    x %in% c("subway_if_uncrowded_else_drive",
+             "switch_to_subway_when_traffic _increases",
+             "PATH_but_not_subway", "subway_but_not_PATH",
+             "drive_COVID_only", "drive_flu_only") ~ "Mixed / conditional",
+    TRUE ~ NA_character_
+  )
+}
+
+long_raw <- data_clean %>%
+  filter(drive_v_subway %in% c("always_drive", "always_subway")) %>%
+  transmute(
+    start_group = if_else(drive_v_subway == "always_drive",
+                          "Started as: always drive", "Started as: always subway"),
+    `Equal travel time +\n no congestion charge\n (starting group)` = drive_v_subway,
+    `Traffic delay\n (time salience)`            = drive_traffic_v_subway,
+    `Congestion charge shown\n (cost salience)`  = drive_charge_v_public_transit,
+    `Flu/COVID surge +\n congestion charge shown\n (health salience)` = drive_charge_v_flu_COVID
+  ) %>%
+  pivot_longer(-start_group, names_to = "condition", values_to = "raw") %>%
+  mutate(raw = na_if(raw, ""), category = collapse_choice(raw))
+
+# CHECK: raw values the coll%apse doesn't recognise (should be 0 rows)
+long_raw %>% filter(!is.na(raw), is.na(category)) %>% count(condition, raw)
+
+bar_data <- long_raw %>%
+  filter(!is.na(category)) %>%
+  count(start_group, condition, category) %>%
+  group_by(start_group, condition) %>%
+  mutate(pct = n / sum(n) * 100, n_total = sum(n)) %>%
+  ungroup() %>%
+  mutate(condition = factor(condition, levels = condition_levels),
+         category  = factor(category, levels = cat_levels))
+
+bar_data %>% distinct(start_group, condition, n_total)   # n per bar
+
+driver_stacked_plot <- ggplot(bar_data, aes(x = condition, y = pct, fill = category)) +
+  geom_col(width = 0.7, colour = "white") +
+  geom_vline(xintercept = 1.5, linetype = "dashed", colour = "grey50") +
+  geom_text(aes(label = if_else(pct >= 5, paste0(round(pct), "%"), "")),
+            position = position_stack(vjust = 0.5), size = 3, family = "serif") +
+  geom_text(data = distinct(bar_data, start_group, condition, n_total),
+            aes(x = condition, y = 102, label = paste0("n = ", n_total)),
+            inherit.aes = FALSE, vjust = 0, size = 3, family = "serif") +
+  facet_wrap(~ start_group, ncol = 1) +
+  scale_fill_manual(values = c("Drive only" = "#c0392b",
+                               "Mixed / conditional" = "grey75",
+                               "Transit only" = "steelblue")) +
+  scale_x_discrete() +
+  scale_y_continuous(limits = c(0, 110), breaks = c(0, 50, 100)) +
+  labs(x = "", y = "% of group", fill = "") +
+  theme_minimal() +
+  theme(text = element_text(family = "serif"),
+        legend.position = "bottom",
+        panel.grid.major.x = element_blank());driver_stacked_plot
+
+ggsave("figure_4_supps.png", 
+       driver_stacked_plot, 
+       dpi = 300, 
+       width = 8, 
+       height = 5, 
+       units = "in")
+```
+
+## 1.6 Impact of Free Bus Policy Mechanism & Access-a-Ride Users
+
+Next, and finally, to explore the proposed policy of free buses, much discussed at the end of 2025, and its potential impact on existing transit choices, we asked participants about their preferences regarding bus travel and the effect of free bus travel on their commute. This question module was based on a smaller sub-sample that was collected only from January 2026 and consisted of approximately N=600 (606) responses.
+
+```{r}
+data_clean %>% 
+  filter(!is.na(free_bus_impact)) %>%
+  count(free_bus_impact) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+As shown below, for the majority, free bus routes would have some impact on the majority of individuals. However, a strong minority (21%) would not take the MTA buses even if they were free - it is unclear if this is pure preference or if it relates to limited access to buses for their regular commute route.
+
+```{r}
+#| echo: false
+# impact of free buses overall: 
+data_clean <- data_clean %>%   mutate(
+  free_bus_impact = recode(
+    free_bus_impact,
+    "No impact - I would still not use the bus for my commute." = "No - I would still not take bus",
+    "No change - I already use the bus every day on my commute." = "No - I already use the bus daily",
+    "Small impact - I would use the bus a little more often on my commute." = "Small impact - I would use the bus more often",
+    "Large impact - I would use the bus much more often on my commute." = "Large impact - I would use the bus much more often",
+    "Major impact - I would use the bus every day on my commute." = "Major impact - I would use the bus daily"
+  ),
+  free_bus_impact = factor(
+    free_bus_impact,
+    levels = c(
+      "No - I would still not take bus",
+      "No - I already use the bus daily",
+      "Small impact - I would use the bus more often",
+      "Large impact - I would use the bus much more often",
+      "Major impact - I would use the bus daily"
+    )
+  )
+)   
+
+data_clean %>%   
+  filter(free_bus_impact != "") %>%   
+  ggplot(., aes(x = free_bus_impact)) +    
+  geom_bar() +   
+  theme_minimal() +   
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  
+  ggtitle("Would a free bus policy impact your commute?") +   
+  labs(y = "", x = "")
+```
+
+Among regular subway users shown the free bus choice sequence (n = 421), the majority would substitute away from paid subway if buses were free. The largest group (42%) would always choose the free bus regardless of service conditions, while a further 30% would switch to subway only when it offered faster, uncrowded service. Only 15% would always take the paid subway regardless of bus conditions, indicating a committed subway preference minority. A smaller group (13%) showed the inverse switching pattern, preferring subway by default but switching to bus when service conditions favoured it. In total, 85% of regular subway users indicated they would use free buses at least some of the time, representing a substantial potential ridership shift with implications for both MTA bus capacity planning and subway crowding reduction during high-demand or high-risk periods.
+
+```{r}
+#| echo: false
+
+bus_sub_users <- data_clean %>%
+  filter(!is.na(free_bus_v_subway_options)) # n = 421
+rm(bus_sub_users)
+
+data_clean %>%
+  filter(!is.na(free_bus_v_subway_options)) %>%
+  mutate(
+    free_bus_v_subway_options = recode(free_bus_v_subway_options,
+      "free_bus_always" = "Always take free bus",
+      "subway_always" = "Always take paid subway",
+      "switch_to_bus_when_faster_empty" = "Switch to bus when faster/empty",
+      "switch_to_subway_when_faster_empty" = "Switch to subway when faster/empty"
+    ),
+    free_bus_v_subway_options = factor(free_bus_v_subway_options, levels = c(
+      "Always take free bus",
+      "Switch to bus when faster/empty",
+      "Switch to subway when faster/empty",
+      "Always take paid subway"
+    ))
+  ) %>%
+  ggplot(aes(x = free_bus_v_subway_options, y = after_stat(count)/sum(after_stat(count)) * 100)) +
+  geom_bar() +
+  scale_y_continuous(limits = c(0, 50)) +
+  labs(
+    title = "Transit choice when buses are free vs paid subway",
+    x = "",
+    y = "% of respondents"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Investigating a more refined sub-sample again, we asked those who currently participate in the Access-A-Ride program if free bus schemes would change their use of Access-A-Ride in anyway. Of the N \~ 600 people who answered the bus policy question approximately 50 people (n = 52) were using and eligible for the Access-A-Ride program.
+
+This question aimed to understand the intersection of current transit access policy in NYC. While it seems the free bus program would not replace the Access-A-Ride Program for most (\~88%), it does seem to offer an optional supplement for many to their current public transit access.
+
+```{r}
+data_clean %>% 
+  filter(!is.na(accessAride_v_free_bus)) %>%
+  count(accessAride_v_free_bus) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+```{r}
+#| echo: false
+# free bus V access a ride:  
+data_clean %>%   
+  filter(accessAride_v_free_bus != "") %>%   
+  mutate(     
+    accessAride_v_free_bus = recode(accessAride_v_free_bus,
+                                    "No change - I would still choose Access-A-Ride when available." = "No change - I would still choose Access-A-Ride",
+                                    "Some change - I would sometimes take the bus instead of Access-A-Ride." = "Some change - I would sometimes take the bus instead",
+                                    "Large change - I would use the bus a lot more and use Access-A-Ride less." = "Large change - I would use the bus a lot more",
+                                    "Complete change - I would only use the bus." = "Complete change - I would only use the bus"     ),    
+    accessAride_v_free_bus = factor(accessAride_v_free_bus,                                       levels = c(
+      "No change - I would still choose Access-A-Ride",
+      "Some change - I would sometimes take the bus instead",
+      "Large change - I would use the bus a lot more",
+      "Complete change - I would only use the bus"                                        ))   
+    ) %>%   
+  ggplot(., aes(x = accessAride_v_free_bus)) +    
+  geom_bar() +   theme_minimal() +   
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +  
+  ggtitle("Would a free bus policy impact your Access-A-Ride usage?") +
+  labs(y = "", x = "")
+```
+
+# 2.0 Quantitative Analysis
+
+## 2.1 Willingness to Wait and Health Implications
+
+Start by understanding our willingness to wait variables.
+
+```{r}
+#| echo: false
+wtw_barplot <- data_clean %>%
+  filter(!is.na(subway_patience_crowdedness), !is.na(flu_subway_patience_crowdedness)) %>%
+  select(subway_patience_crowdedness, flu_subway_patience_crowdedness) %>%
+  pivot_longer(everything(), names_to = "condition", values_to = "patience") %>%
+  mutate(condition = recode(condition,
+    "subway_patience_crowdedness" = "Normal Conditions",
+    "flu_subway_patience_crowdedness" = "Health Risk Conditions"
+  )) %>%
+  ggplot(aes(x = patience, fill = condition)) +
+  geom_histogram( aes(y = after_stat(density * width)),
+    bins = 6, position = "dodge", alpha = 0.7) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c("Normal Conditions" = "steelblue", "Health Risk Conditions" = "#c0392b")) +
+  labs(#title = "Distribution of crowding patience: normal vs flu/COVID",
+       x = "Willingness-to-wait score (0-5)", 
+       y = "Percentage per condition", 
+       fill = "") +
+  theme_minimal() +
+  theme(legend.position = "bottom"); wtw_barplot
+```
+
+Build a transition matrix to trace changes in patience. We have a clear "never wait" group" and then people largely get pulled to absolute patience in flu/COVID from the middle bars.
+
+The plot below indicates that the population splits roughly into three groups:
+
+1.  **Already at ceiling** - were patient, stay patient (5,5)
+
+2.  **Health-responsive** - moderate normal patience, shift up under health risk
+
+3.  **Inflexible** - stay at zero or drop, regardless of health context
+
+```{r}
+#| echo: false
+bubble_plot <- data_clean %>%
+  filter(!is.na(subway_patience_crowdedness), !is.na(flu_subway_patience_crowdedness)) %>%
+  count(subway_patience_crowdedness, flu_subway_patience_crowdedness) %>%
+  mutate(
+    movement = case_when(
+      flu_subway_patience_crowdedness > subway_patience_crowdedness ~ "More W-T-W",
+      flu_subway_patience_crowdedness < subway_patience_crowdedness ~ "Less W-T-W",
+      TRUE ~ "No change"
+    )
+  ) %>%
+  ggplot(aes(x = factor(subway_patience_crowdedness), 
+             y = factor(flu_subway_patience_crowdedness),
+             fill = movement, size = n)) +
+  geom_point(shape = 21, alpha = 0.8) +
+  scale_size_continuous(range = c(2, 20), name = "N respondents") +
+  scale_fill_manual(values = c(
+    "More W-T-W" = "darkgreen",
+    "Less W-T-W" = "#c0392b",
+    "No change" = "grey70"
+  )) +
+  labs(
+    #title = "Transition in crowding patience: normal to flu/COVID conditions",
+    x = "Normal W-T-W score",
+    y = "Health Risk W-T-W score",
+    fill = "Direction"
+  ) +
+  theme_minimal(); bubble_plot
+```
+
+Testing this formally willingness to wait for a less crowded subway train was significantly greater during hypothetical flu and COVID surges than under normal commuting conditions (Wilcoxon signed-rank test, V = 337,595, p \< .001). The significant upward shift in patience under health risk conditions indicates that health salience substantially increases behavioral flexibility around crowding. This has direct implications for the design of real-time crowding alert systems, where health-contextualized information may be more effective at driving behavior change than crowding information alone.
+
+```{r}
+#| echo: false
+# Formal test of shift in patience between normal and flu/COVID conditions
+wilcox.test(
+  data_clean$flu_subway_patience_crowdedness,
+  data_clean$subway_patience_crowdedness,
+  paired = TRUE,
+  alternative = "greater"  # testing if flu/COVID patience is greater
+)
+
+# And descriptives to accompany it
+data_clean %>%
+  summarise(
+    mean_normal = mean(subway_patience_crowdedness, na.rm = TRUE),
+    sd_normal = sd(subway_patience_crowdedness, na.rm = TRUE),
+    mean_flu = mean(flu_subway_patience_crowdedness, na.rm = TRUE),
+    sd_flu = sd(flu_subway_patience_crowdedness, na.rm = TRUE),
+    n = sum(!is.na(subway_patience_crowdedness) & !is.na(flu_subway_patience_crowdedness))
+  )
+```
+
+Plotting final:
+
+```{r}
+
+combined_plot <- (wtw_barplot + bubble_plot) & theme(text = element_text(family = "serif")); combined_plot
+
+ggsave("figure_2_supps.png", 
+       combined_plot, 
+       dpi = 300, 
+       width = 10, 
+       height = 6, 
+       units = "in")
+```
+
+## 2.2 Willingness to Pay
+
+Rideshare substitution away from public transit was significantly predicted by both health risk context and subway crowding. Under normal conditions, respondents were significantly more likely to choose rideshare over a crowded than an empty subway (p \< .001). Health risk substantially amplified this effect, rideshare substitution increased significantly when flu/COVID conditions were introduced both over a crowded subway (p \< .001) and an empty subway (p \< .001), suggesting that health salience drives substitution independently of crowding. Under flu/COVID conditions, crowding further increased rideshare substitution above the already-elevated health risk baseline (p \< .001), confirming that crowding and health risk have compounding effects on the decision to substitute away from public transit.
+
+```{r}
+data_clean %>%
+  select(uber_v_busySubway, uber_v_emptySubway,
+         flu_uber_v_busySubway, flu_uber_v_emptySubway) %>%
+  pivot_longer(everything(), names_to = "condition", values_to = "choice") %>%
+  count(condition, choice) %>%
+  group_by(condition) %>%
+  mutate(pct = round(n / sum(n) * 100, 1))
+```
+
+```{r}
+rideshare_plot_data <- data_clean %>%
+  summarise(
+    `Standard|Empty subway`         = mean(str_detect(uber_v_emptySubway, "uber_29"), na.rm = TRUE) * 100,
+    `Standard|Crowded subway`       = mean(str_detect(uber_v_busySubway, "uber_29"), na.rm = TRUE) * 100,
+    `Flu/COVID surge|Empty subway`  = mean(str_detect(flu_uber_v_emptySubway, "uber_29"), na.rm = TRUE) * 100,
+    `Flu/COVID surge|Crowded subway` = mean(str_detect(flu_uber_v_busySubway, "uber_29"), na.rm = TRUE) * 100
+  ) %>%
+  pivot_longer(everything(), values_to = "pct") %>%
+  separate(name, into = c("context", "subway"), sep = "\\|") %>%
+  mutate(
+    context = factor(context,
+                     levels = c("Standard", "Flu/COVID surge"),
+                     labels = c("Normal Conditions", "Health Risk Conditions")),
+    subway  = factor(subway, levels = c("Empty subway", "Crowded subway"))
+  )
+rideshare_plot <- ggplot(rideshare_plot_data,
+                         aes(x = subway, y = pct, fill = context)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6, alpha = 0.85) +
+  geom_text(aes(label = paste0(round(pct, 1), "%")),
+            position = position_dodge(width = 0.7), vjust = -0.5, size = 3.5,
+            family = "serif") +
+  scale_fill_manual(values = c("Normal Conditions" = "steelblue",
+                               "Health Risk Conditions" = "#c0392b")) +
+  scale_y_continuous(limits = c(0, 50), expand = c(0, 0)) +
+  labs(x = "", y = "% willing to pay for rideshare over subway", fill = "") +
+  theme_minimal() +
+  theme(legend.position = "bottom") +
+  theme(text = element_text(family = "serif"));rideshare_plot
+
+ggsave("figure_3_supps.png", rideshare_plot,
+       dpi = 300, width = 6, height = 4, units = "in")
+```
+
+```{r}
+#| echo: false
+data_clean <- data_clean %>%
+  mutate(
+    uber_busy_bin = if_else(uber_v_busySubway == "uber_29", 1L, 0L),
+    uber_empty_bin = if_else(uber_v_emptySubway == "uber_29", 1L, 0L),
+    flu_uber_busy_bin = if_else(flu_uber_v_busySubway == "flu_uber_29", 1L, 0L),
+    flu_uber_empty_bin = if_else(flu_uber_v_emptySubway == "flu_uber_29", 1L, 0L)
+  )
+
+# Health risk effect under crowded conditions
+wilcox.test(data_clean$flu_uber_busy_bin, data_clean$uber_busy_bin,
+            paired = TRUE, alternative = "greater")
+
+# Health risk effect under empty conditions
+wilcox.test(data_clean$flu_uber_empty_bin, data_clean$uber_empty_bin,
+            paired = TRUE, alternative = "greater")
+
+# Crowding effect under normal conditions
+wilcox.test(data_clean$uber_busy_bin, data_clean$uber_empty_bin,
+            paired = TRUE, alternative = "greater")
+
+# Crowding effect under flu/COVID conditions
+wilcox.test(data_clean$flu_uber_busy_bin, data_clean$flu_uber_empty_bin,
+            paired = TRUE, alternative = "greater")
+```
+
+```{r}
+rideshare_long <- data_clean %>%
+  select(uber_busy_bin, uber_empty_bin, flu_uber_busy_bin, flu_uber_empty_bin) %>%
+  filter(complete.cases(.)) %>%
+  mutate(id = row_number()) %>%
+  pivot_longer(-id, names_to = "condition", values_to = "choice")
+
+friedman.test(choice ~ condition | id, data = rideshare_long)
+
+# n entering the test
+n_distinct(rideshare_long$id)
+```
+
+These findings remained robust when excluding participants who provided inconsistent responses across the non-adaptive rideshare substitution questions (n = 368 excluded, final n = 2103). All four comparisons remained highly significant (all p \< .001)
+
+```{r}
+#| echo: false
+# Create clean sample excluding inconsistent responders
+data_clean_consistent <- data_clean %>%
+  filter(
+    !(uber_v_busySubway == "congested_subway_2.90" & uber_v_emptySubway == "uber_29"),
+    !(flu_uber_v_busySubway == "flu_congested_subway_2.90" & flu_uber_v_emptySubway == "flu_uber_29")
+  )
+
+cat("N after excluding inconsistent responders:", nrow(data_clean_consistent), "\n")
+
+# Rerun four tests on consistent sample
+wilcox.test(data_clean_consistent$flu_uber_busy_bin, data_clean_consistent$uber_busy_bin,
+            paired = TRUE, alternative = "greater")
+
+wilcox.test(data_clean_consistent$flu_uber_empty_bin, data_clean_consistent$uber_empty_bin,
+            paired = TRUE, alternative = "greater")
+
+wilcox.test(data_clean_consistent$uber_busy_bin, data_clean_consistent$uber_empty_bin,
+            paired = TRUE, alternative = "greater")
+
+wilcox.test(data_clean_consistent$flu_uber_busy_bin, data_clean_consistent$flu_uber_empty_bin,
+            paired = TRUE, alternative = "greater")
+```
+
+Place these scores into an omnibus test
+
+```{r}
+# Reshape to long format for Friedman test
+rideshare_long <- data_clean_consistent %>%
+  select(uber_busy_bin, uber_empty_bin, flu_uber_busy_bin, flu_uber_empty_bin) %>%
+  filter(complete.cases(.)) %>%
+  mutate(id = row_number()) %>%
+  pivot_longer(-id, names_to = "condition", values_to = "choice")
+
+# Friedman test
+friedman.test(choice ~ condition | id, data = rideshare_long)
+```
+
+# 3.0 Spatial analysis - friction and warp
+
+## 3.1 Data cleaning and loading
+
+First clean up the zip code data that will form the basis of these analyses.
+
+```{r}
+#| echo: false
+# Clean and classify work zips
+work_zips <- data_clean %>%
+  distinct(work_zipcode) %>%
+  rename(raw = work_zipcode) %>%
+  mutate(
+    zip_type = case_when(
+      str_detect(raw, "^\\d{5}") ~ "exact_zip",
+      str_detect(raw, "general - whole borough") ~ "borough_general",
+      TRUE ~ "out_of_metro"
+    ),
+    zip_clean = case_when(
+      zip_type == "exact_zip" ~ str_extract(raw, "^\\d{5}"),
+      zip_type == "borough_general" ~ str_extract(raw, "^\\w+"),
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  mutate(
+    zip_clean = str_pad(zip_clean, 5, "left", "0"),
+    zip_type = if_else(
+      zip_type == "exact_zip" & str_sub(zip_clean, 1, 2) %in% c("06", "07", "08", "19"),
+      "out_of_metro",
+      zip_type
+    )
+  )
+
+# Clean home zips 
+home_zips <- data_clean %>%
+  distinct(home_zipcode) %>%
+  rename(zip_clean = home_zipcode) %>%
+  mutate(
+    zip_clean = str_pad(zip_clean, 5, "left", "0"),
+    zip_type = "home"
+  )
+
+# Commercial zip crosswalk
+commercial_crosswalk <- tribble(
+  ~zip_clean,  ~zip_snap,
+  "10008",     "10007",
+  "10043",     "10007",
+  "10045",     "10007",
+  "10055",     "10022",
+  "10060",     "10023",
+  "10080",     "10007",
+  "10081",     "10007",
+  "10087",     "10007",
+  "10090",     "10007",
+  "10102",     "10019",
+  "10106",     "10019",
+  "10109",     "10019",
+  "10114",     "10019",
+  "10116",     "10001",
+  "10118",     "10001",
+  "10130",     "10007",
+  "10132",     "10007",
+  "10150",     "10022",
+  "10211",     "10007",
+  "10212",     "10007",
+  "10249",     "10007",
+  "10260",     "10007",
+  "10285",     "10007",
+  "10602",     "10601",
+  "10610",     "10601",
+  "10702",     "10701",
+  "10802",     "10801",
+  "11256",     "11234",
+  "06836",     NA_character_,
+  "07061",     NA_character_,
+  "07474",     NA_character_,
+  "08604",     NA_character_,
+  "11120",     "11101",
+  "11352",     "11355",
+  "11386",     "11385",
+  "19048",     NA_character_,
+  "19424",     NA_character_
+)
+
+# Apply crosswalk to work_zips
+work_zips <- work_zips %>%
+  left_join(commercial_crosswalk, by = "zip_clean") %>%
+  mutate(
+    zip_type = if_else(
+      zip_clean %in% c("06836","07061","07474","08604","19048","19424"),
+      "out_of_metro",
+      zip_type
+    ),
+    zip_final = case_when(
+      !is.na(zip_snap) ~ zip_snap,
+      TRUE ~ zip_clean
+    )
+  )
+
+# Collect unique exact zips to geocode 
+exact_zips_needed <- c(
+  home_zips$zip_clean,
+  work_zips %>% filter(zip_type == "exact_zip") %>% pull(zip_final)
+) %>% unique()
+
+cat("Unique zips to geocode:", length(exact_zips_needed), "\n")
+
+# Pull ZCTA boundaries and compute centroids 
+zctas <- zctas(cb = TRUE, year = 2020)
+
+zip_centroids <- zctas %>%
+  filter(ZCTA5CE20 %in% exact_zips_needed) %>%
+  st_centroid() %>%
+  select(zip = ZCTA5CE20, geometry) %>%
+  mutate(
+    lon = st_coordinates(geometry)[, 1],
+    lat = st_coordinates(geometry)[, 2]
+  )
+
+# Snap commercial zips to residential centroids 
+snap_targets <- commercial_crosswalk %>%
+  filter(!is.na(zip_snap)) %>%
+  pull(zip_snap) %>%
+  unique()
+
+snap_centroids <- zctas %>%
+  filter(ZCTA5CE20 %in% snap_targets) %>%
+  st_centroid() %>%
+  select(zip = ZCTA5CE20, geometry) %>%
+  mutate(
+    lon = st_coordinates(geometry)[, 1],
+    lat = st_coordinates(geometry)[, 2]
+  )
+
+commercial_centroids <- commercial_crosswalk %>%
+  filter(!is.na(zip_snap)) %>%
+  left_join(snap_centroids, by = c("zip_snap" = "zip")) %>%
+  select(zip = zip_clean, geometry, lon, lat) %>%
+  filter(!zip %in% zip_centroids$zip)  # only add truly new zips
+
+zip_centroids <- bind_rows(zip_centroids, commercial_centroids)
+
+cat("Zips matched after snapping:", nrow(zip_centroids), "\n")
+```
+
+Pull and align the subway station information with participant zip code information.
+
+```{r}
+#| echo: false
+# get subway station information
+nyc_subway <- read_gtfs("http://web.mta.info/developers/data/nyct/subway/google_transit.zip")
+
+stations <- nyc_subway$stops %>%
+  filter(location_type == 1) %>%  # parent stations only, not individual platforms
+  select(stop_id, stop_name, stop_lat, stop_lon)
+
+cat("Stations loaded:", nrow(stations), "\n") # loads 496 stations
+
+stations_sf <- stations %>% # get their spatial info
+  st_as_sf(coords = c("stop_lon", "stop_lat"), crs = 4326)
+
+# Verify coordinate systems match
+st_crs(stations_sf)
+st_crs(zip_centroids)
+
+stations_sf <- stations_sf %>% st_transform(crs = 4269) # now they match
+```
+
+Add in other transit networks like PATH and LIRR and metroNORTH to understand outer suburbs:
+
+```{r}
+#| echo: false
+# Load Metro-North stations
+metro_north <- read_gtfs("http://web.mta.info/developers/data/mnr/google_transit.zip")
+
+# Load LIRR stations  
+lirr <- read_gtfs("http://web.mta.info/developers/data/lirr/google_transit.zip")
+
+# Load PATH stations
+path <- read_gtfs("http://data.trilliumtransit.com/gtfs/path-nj-us/path-nj-us.zip")
+
+# Extract parent stations from each
+metro_north_stations <- metro_north$stops %>%
+  select(stop_id, stop_name, stop_lat, stop_lon) %>%
+  mutate(network = "metro_north")
+
+lirr_stations <- lirr$stops %>%
+  select(stop_id, stop_name, stop_lat, stop_lon) %>%
+  mutate(network = "lirr")
+
+path_stations <- path$stops %>%
+  filter(is.na(parent_station) | parent_station == "") %>%
+  select(stop_id, stop_name, stop_lat, stop_lon) %>%
+  mutate(network = "path")
+
+# Check counts
+cat("Metro-North stations:", nrow(metro_north_stations), "\n")
+cat("LIRR stations:", nrow(lirr_stations), "\n")
+cat("PATH stations:", nrow(path_stations), "\n")
+```
+
+Combine all transit networks into one grid.
+
+```{r}
+#| echo: false
+# Combine all non-subway stations
+outer_stations <- bind_rows(metro_north_stations, lirr_stations, path_stations) %>%
+  st_as_sf(coords = c("stop_lon", "stop_lat"), crs = 4326) %>%
+  st_transform(crs = 2263) %>%
+  mutate(
+    x = st_coordinates(geometry)[, 1],
+    y = st_coordinates(geometry)[, 2]
+  ) %>%
+  st_drop_geometry()
+
+# Assign network to zip centroids by prefix
+zip_centroids <- zip_centroids %>%
+  mutate(
+    network = case_when(
+      str_sub(zip, 1, 2) == "07" ~ "path",
+      str_sub(zip, 1, 2) == "08" ~ "path",        # add this
+      str_sub(zip, 1, 3) %in% c("115", "116", "117", "118", "119") ~ "lirr",  # extend to 115
+      str_sub(zip, 1, 3) %in% c("105", "106", "107", "108", "109") ~ "metro_north",
+      str_sub(zip, 1, 2) == "06" ~ "metro_north",
+      str_sub(zip, 1, 2) %in% c("12", "13", "14", "18", "19") ~ "out_of_metro",
+      TRUE ~ "subway"
+    )
+  )
+
+zip_centroids %>% st_drop_geometry() %>% count(network)
+
+# Check assignment
+zip_centroids %>% count(network)
+```
+
+```{r}
+#| echo: false
+# Project everything to NY State Plane feet (EPSG:2263) for distance calculations
+zip_centroids <- zip_centroids %>% 
+  st_transform(crs = 2263) %>%
+  mutate(
+    x = st_coordinates(geometry)[, 1],
+    y = st_coordinates(geometry)[, 2]
+  )
+
+stations_coords <- stations_sf %>%
+  st_transform(crs = 2263) %>%
+  mutate(
+    x = st_coordinates(geometry)[, 1],
+    y = st_coordinates(geometry)[, 2]
+  ) %>%
+  st_drop_geometry() %>%
+  select(stop_id, stop_name, x, y)
+
+# Warp coordinate interpolation function
+warp_coord <- function(val, min_val, max_val, edges, n_cells) {
+  if (val <= min_val) return(edges[1])
+  if (val >= max_val) return(edges[length(edges)])
+  raw_index <- (val - min_val) / ((max_val - min_val) / n_cells)
+  idx <- min(n_cells, max(1, floor(raw_index)))
+  fraction <- raw_index - floor(raw_index)
+  edges[idx] + (edges[idx + 1] - edges[idx]) * fraction
+}
+```
+
+Now begin to work towards calculating a warp score for each participant - this accounts for how far away the nearest station is such that it "warps" the map of NYC showing that some areas are technically "further away" than others because they are poorly serviced by public transit. Essentially it warps distance relative to transit deserts. This is helpful as it tells us more about why willingness to wait or driving views might be different for different people in our study.
+
+This process broadly follows the work of <https://castrio.me/nyc/> with warp scores adapted as seen in the code housed in <https://github.com/AntCas/nyc-cartogram/tree/main>.
+
+Importantly, however, this warp map expands to include LIRR, PATH, and metro-north networks also with the friction score calculated relative to the most relevant transit network for the home zip code of each participant.
+
+```{r}
+#| echo: false
+# Compute NYC bounding box for subway grid (tight, borough-level)
+nyc_bbox <- counties(state = "NY", cb = TRUE, year = 2020) %>%
+  filter(NAME %in% c("New York", "Kings", "Queens", "Bronx", "Richmond")) %>%
+  st_transform(crs = 2263) %>%
+  st_union() %>%
+  st_buffer(10000) %>%
+  st_bbox()
+
+# Function to compute displacement for a set of zips against a set of stations
+compute_network_friction <- function(zip_subset, network_stations,
+                                     grid_cols = 170, grid_rows = 170,
+                                     decay_feet = 2789, base_weight = 0.2,
+                                     sharpness = 1.4, circuity = 1.25,
+                                     bbox = NULL) {
+  
+  warp_coord <- function(val, min_val, max_val, edges, n_cells) {
+    if (val <= min_val) return(edges[1])
+    if (val >= max_val) return(edges[length(edges)])
+    raw_index <- (val - min_val) / ((max_val - min_val) / n_cells)
+    idx <- min(n_cells, max(1, floor(raw_index)))
+    fraction <- raw_index - floor(raw_index)
+    edges[idx] + (edges[idx + 1] - edges[idx]) * fraction
+  }
+  
+  station_matrix <- network_stations %>% select(x, y) %>% as.matrix()
+  
+  if (is.null(bbox)) {
+    min_x <- min(zip_subset$x) - 50000
+    max_x <- max(zip_subset$x) + 50000
+    min_y <- min(zip_subset$y) - 50000
+    max_y <- max(zip_subset$y) + 50000
+  } else {
+    min_x <- bbox["xmin"]
+    max_x <- bbox["xmax"]
+    min_y <- bbox["ymin"]
+    max_y <- bbox["ymax"]
+  }
+  
+  grid <- expand.grid(col = 1:grid_cols, row = 1:grid_rows) %>%
+    mutate(
+      x = min_x + (col - 0.5) * (max_x - min_x) / grid_cols,
+      y = min_y + (row - 0.5) * (max_y - min_y) / grid_rows
+    )
+  
+  nn <- FNN::get.knnx(station_matrix, grid %>% select(x, y) %>% as.matrix(), k = 1)
+  
+  grid <- grid %>%
+    mutate(
+      nearest_dist = nn$nn.dist[, 1],
+      walk_dist = nearest_dist * circuity,
+      weight = base_weight + exp(-((walk_dist / decay_feet) ^ sharpness))
+    )
+  
+  col_masses <- grid %>% group_by(col) %>%
+    summarise(mass = sum(weight)) %>% mutate(mass = mass / sum(mass))
+  row_masses <- grid %>% group_by(row) %>%
+    summarise(mass = sum(weight)) %>% mutate(mass = mass / sum(mass))
+  
+  x_edges <- c(min_x, min_x + cumsum(col_masses$mass) * (max_x - min_x))
+  y_edges <- c(min_y, min_y + cumsum(row_masses$mass) * (max_y - min_y))
+  x_edges[length(x_edges)] <- max_x
+  y_edges[length(y_edges)] <- max_y
+  
+  zip_subset %>%
+    mutate(
+      x_warped = map_dbl(x, warp_coord, min_val = min_x, max_val = max_x,
+                         edges = x_edges, n_cells = grid_cols),
+      y_warped = map_dbl(y, warp_coord, min_val = min_y, max_val = max_y,
+                         edges = y_edges, n_cells = grid_rows),
+      displacement = sqrt((x_warped - x)^2 + (y_warped - y)^2)
+    ) %>%
+    select(zip, displacement)
+}
+
+# Compute friction per network
+subway_friction <- zip_centroids %>%
+  filter(network == "subway") %>%
+  compute_network_friction(stations_coords, bbox = nyc_bbox)
+
+path_friction <- zip_centroids %>%
+  filter(network == "path") %>%
+  compute_network_friction(outer_stations %>% filter(network == "path"))
+
+lirr_friction <- zip_centroids %>%
+  filter(network == "lirr") %>%
+  compute_network_friction(outer_stations %>% filter(network == "lirr"))
+
+metro_north_friction <- zip_centroids %>%
+  filter(network == "metro_north") %>%
+  compute_network_friction(outer_stations %>% filter(network == "metro_north"))
+
+all_friction <- bind_rows(subway_friction, path_friction, lirr_friction, metro_north_friction)
+
+all_friction <- all_friction %>%
+  st_drop_geometry() %>%
+  mutate(displacement = max(displacement, na.rm = TRUE) - displacement)
+
+cat("Total friction scores computed:", nrow(all_friction), "\n")
+cat("Displacement range:", round(min(all_friction$displacement)),
+    "to", round(max(all_friction$displacement)), "feet\n")
+```
+
+Stitch back to the data frame itself.
+
+```{r}
+#| echo: false
+home_friction <- all_friction %>%
+  rename(home_displacement = displacement)
+
+data_clean <- data_clean %>%
+  mutate(home_zip_clean = str_pad(home_zipcode, 5, "left", "0")) %>%
+  left_join(home_friction, by = c("home_zip_clean" = "zip"))
+
+cat("Respondents with home friction score:", sum(!is.na(data_clean$home_displacement)), "\n")
+cat("Total respondents:", nrow(data_clean), "\n")
+```
+
+Try to understand validity of these friction/access scores:
+
+```{r}
+#| echo: false
+# Commute time validation
+data_clean <- data_clean %>%
+  mutate(commute_length = as.numeric(commute_length))
+
+data_clean %>%
+  filter(commute_length > 0, commute_length <= 120, !is.na(home_displacement)) %>%
+  mutate(friction_quartile = factor(ntile(home_displacement, 4),
+    labels = c("Q1 Low friction", "Q2", "Q3", "Q4 High friction"))) %>%
+  ggplot(aes(x = friction_quartile, y = commute_length, fill = friction_quartile)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.3) +
+  scale_fill_brewer(palette = "Reds") +
+  labs(
+    title = "Commute time by transit friction quartile",
+    subtitle = "Inverted network-aware friction scores",
+    x = "Transit friction quartile",
+    y = "Commute time (minutes)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+
+```
+
+```{r}
+#| echo: false
+subway_zips <- zip_centroids %>%
+  st_drop_geometry() %>%
+  filter(network == "subway") %>%
+  pull(zip)
+
+data_clean %>%
+  filter(home_zip_clean %in% subway_zips) %>%
+  filter(!is.na(home_displacement)) %>%
+  mutate(
+    is_subway_user = transport_use_subway == "I regularly use this option(s)  to commute to work",
+    friction_quartile = factor(ntile(home_displacement, 4),
+      labels = c("Q1 Low friction", "Q2", "Q3", "Q4 High friction"))
+  ) %>%
+  group_by(friction_quartile) %>%
+  summarise(n = n(), pct_subway = mean(is_subway_user, na.rm = TRUE) * 100) %>%
+  ggplot(aes(x = friction_quartile, y = pct_subway, fill = friction_quartile)) +
+  geom_col(alpha = 0.8) +
+  scale_fill_brewer(palette = "Reds") +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(
+    title = "Rate of regular subway use by transit friction quartile",
+    subtitle = "Subway network respondents only",
+    x = "Transit friction quartile",
+    y = "% who regularly use subway"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+We now have a subway access/transit access friction metric that is linked to our data.
+
+It does not correlate clearly with overall commute time but this is to be expected as we didn't account for destination zip code.
+
+The best way to check the scores look reasonable is to assess them geographically - plot them across the five boroughs:
+
+```{r}
+#| echo: false
+# NYC borough boundaries
+nyc_boroughs <- counties(state = "NY", cb = TRUE, year = 2020) %>%
+  filter(NAME %in% c("New York", "Kings", "Queens", "Bronx", "Richmond")) %>%
+  st_transform(crs = 4326)
+
+# Get all NYC ZCTAs clipped to borough boundaries
+nyc_zctas <- zctas(cb = TRUE, year = 2020) %>%
+  st_transform(crs = 4326)
+nyc_zctas <- nyc_zctas[st_intersects(nyc_zctas, st_union(nyc_boroughs),
+                                      sparse = FALSE)[,1], ]
+
+# Join friction scores to ZCTAs
+nyc_friction_map <- nyc_zctas %>%
+  select(zip = ZCTA5CE20, geometry) %>%
+  left_join(st_drop_geometry(all_friction), by = "zip")
+
+# Map
+friction_map <- ggplot() +
+  geom_sf(data = nyc_boroughs, fill = "grey90", color = "white", linewidth = 0.5) +
+  geom_sf(data = nyc_friction_map, aes(fill = displacement), color = NA) +
+  scale_fill_viridis_c(option = "magma", na.value = "grey80",
+                       name = "Transit Friction \n(displacement in ft)",
+                       labels = scales::comma) +
+  labs(#title = "Transit friction score across NYC",
+       #subtitle = "Network-aware: subway, PATH, LIRR, Metro-North"
+    ) +
+  theme_void();friction_map
+```
+
+Across all zips:
+
+```{r}
+# Get state boundaries for NY, NJ, CT as base
+metro_states <- states(cb = TRUE, year = 2020) %>%
+  filter(NAME %in% c("New York", "New Jersey", "Connecticut", "Pennsylvania")) %>%
+  st_transform(crs = 4326)
+
+# Get ZCTAs for all home zips including out of NYC
+all_zctas <- zctas(cb = TRUE, year = 2020) %>%
+  st_transform(crs = 4326) %>%
+  filter(ZCTA5CE20 %in% home_zips$zip_clean)
+
+# Sample density per zip
+home_density <- data_clean %>%
+  count(home_zip_clean, name = "n_respondents")
+
+# Join density to ZCTAs
+sample_map <- all_zctas %>%
+  select(zip = ZCTA5CE20, geometry) %>%
+  left_join(home_density, by = c("zip" = "home_zip_clean"))
+
+# Map
+ggplot() +
+  geom_sf(data = metro_states, fill = "grey90", color = "white", linewidth = 0.5) +
+  geom_sf(data = sample_map, aes(fill = n_respondents), color = NA) +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90",
+                       name = "Respondents") +
+  coord_sf(xlim = c(-75.4, -71.5), ylim = c(39.1, 41.9)) +
+  labs(title = "Sample distribution by home zip code",
+       subtitle = "NYC metro area") +
+  theme_void()
+```
+
+```{r}
+# Main map - full metro area
+main_map <- ggplot() +
+  geom_sf(data = metro_states, fill = "grey90", color = "white", linewidth = 0.5) +
+  geom_sf(data = sample_map, aes(fill = n_respondents), color = NA) +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90",
+                       name = "N") +
+  coord_sf(xlim = c(-75.4, -71.5), ylim = c(39.1, 41.9)) +
+  #labs(title = "Sample distribution by home zip code",
+   #    subtitle = "NYC metro area") +
+  theme_void()
+
+# Inset map - zoomed into Manhattan and inner boroughs
+inset_map <- ggplot() +
+  geom_sf(data = metro_states, fill = "grey90", color = "white", linewidth = 0.5) +
+  geom_sf(data = sample_map, aes(fill = n_respondents), color = NA) +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90",
+                       name = "N") +
+  coord_sf(xlim = c(-74.05, -73.7), ylim = c(40.55, 40.85)) +
+  theme_void() +
+  theme(legend.position = "none",
+      panel.border = element_rect(color = "black", fill = NA, linewidth = 1))
+
+# Combine
+combined_plot <- main_map + inset_element(inset_map, left = 0.6, bottom = 0, right = 1, top = 0.5)
+```
+
+```{r}
+combined_plot <- (combined_plot) & theme(text = element_text(family = "serif")); combined_plot
+
+ggsave("figure_1_supps.png", 
+       combined_plot, 
+       dpi = 300, 
+       width = 8, 
+       height = 5, 
+       units = "in")
+```
+
+## 3.2 Analysis using spatial information
+
+Now that we have the friction scores it is time to see how they relate to the behavioral scores and measures we have. First, check on our sample distribution across space - are we overly represented in one area and therefore in one type of friction score?
+
+```{r}
+#| echo: false
+# Sample density per zip
+home_density <- data_clean %>%
+  count(home_zip_clean, name = "n_respondents")
+
+# Join to NYC ZCTAs
+nyc_density_map <- nyc_zctas %>%
+  select(zip = ZCTA5CE20, geometry) %>%
+  left_join(home_density, by = c("zip" = "home_zip_clean"))
+
+# Map
+ggplot() +
+  geom_sf(data = nyc_boroughs, fill = "grey90", color = "white", linewidth = 0.5) +
+  geom_sf(data = nyc_density_map, aes(fill = n_respondents), color = NA) +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90",
+                       name = "Respondents") +
+  labs(title = "Sample density by home zip code") +
+  theme_void()
+```
+
+Good sample distribution - next we need to review variables in light of this spatial friction variable. Start by understanding our willingness to wait variables in relation to this friction.
+
+The below suggest that people's behavioral responsiveness to health risk information appears largely independent of where they live relative to transit access. This suggests that willingness to respond to crowding information during health surges is fairly uniform across the population regardless of structural access.
+
+```{r}
+#| echo: false
+# Classify respondents into the three groups
+data_clean <- data_clean %>%
+  mutate(
+    patience_group = case_when(
+      subway_patience_crowdedness == 5 & flu_subway_patience_crowdedness == 5 ~ "Already at ceiling",
+      flu_subway_patience_crowdedness > subway_patience_crowdedness ~ "Health-responsive",
+      flu_subway_patience_crowdedness <= subway_patience_crowdedness ~ "Inflexible",
+      TRUE ~ NA_character_
+    )
+  )
+
+# Check group sizes
+data_clean %>% count(patience_group)
+
+# Plot group membership by friction quartile
+data_clean %>%
+  filter(!is.na(home_displacement), !is.na(patience_group)) %>%
+  mutate(friction_quartile = factor(ntile(home_displacement, 4),
+    labels = c("Q1 Low friction", "Q2", "Q3", "Q4 High friction"))) %>%
+  group_by(friction_quartile, patience_group) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(friction_quartile) %>%
+  mutate(pct = n / sum(n) * 100) %>%
+  ggplot(aes(x = friction_quartile, y = pct, fill = patience_group)) +
+  geom_col(alpha = 0.8) +
+  scale_fill_manual(values = c(
+    "Already at ceiling" = "grey70",
+    "Health-responsive" = "#c0392b",
+    "Inflexible" = "steelblue"
+  )) +
+  labs(
+    title = "Patience group membership by transit friction quartile",
+    x = "Transit friction quartile",
+    y = "% of respondents",
+    fill = ""
+  ) +
+  theme_minimal()
+```
+
+What about with regard to information sensitivity?
+
+```{r}
+#| echo: false
+impact_levels <- c("No impact", "Minimal impact", "Some impact", "Significant impact")
+
+data_clean <- data_clean %>%
+  mutate(
+    app_crowd_platform_n = as.numeric(factor(app_crowd_platform, levels = impact_levels)),
+    app_crowd_train_n = as.numeric(factor(app_crowd_train, levels = impact_levels)),
+    app_crowd_car_n = as.numeric(factor(app_crowd_car, levels = impact_levels))
+  )
+
+data_clean %>%
+  filter(!is.na(home_displacement)) %>%
+  mutate(friction_quartile = factor(ntile(home_displacement, 4),
+    labels = c("Q1 Low friction", "Q2", "Q3", "Q4 High friction"))) %>%
+  group_by(friction_quartile) %>%
+  summarise(
+    Platform = mean(app_crowd_platform_n, na.rm = TRUE),
+    Train = mean(app_crowd_train_n, na.rm = TRUE),
+    Car = mean(app_crowd_car_n, na.rm = TRUE)
+  ) %>%
+  pivot_longer(-friction_quartile, names_to = "information_type", values_to = "mean_impact") %>%
+  ggplot(aes(x = friction_quartile, y = mean_impact, 
+             color = information_type, group = information_type)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  scale_color_manual(values = c("Platform" = "steelblue", 
+                                "Train" = "#c0392b", 
+                                "Car" = "darkgreen")) +
+  scale_y_continuous(limits = c(1, 4), 
+                     breaks = 1:4,
+                     labels = impact_levels) +
+  labs(
+    title = "Responsiveness to crowding information by friction quartile",
+    x = "Transit friction quartile",
+    y = "Mean impact rating",
+    color = "Information type"
+  ) +
+  theme_minimal()
+```
+
+Understanding this statistically, in a linear regression model, transit friction significantly predicts reduced perceived utility of crowding information across all three information types, with the strongest effect for platform crowding. This suggests information systems alone may be insufficient for high-friction commuters who lack the structural flexibility to act on crowding alerts.
+
+```{r}
+#| echo: false
+lm(app_crowd_train_n ~ home_displacement, data = data_clean) %>% summary()
+lm(app_crowd_platform_n ~ home_displacement, data = data_clean) %>% summary()
+lm(app_crowd_car_n ~ home_displacement, data = data_clean) %>% summary()
+```
+
+Taken together these findings suggest that sensitivity to information and behavioral flexibility are dissociable, and the friction metrics explains the former but not the latter.
+
+```{r}
+
+data_clean <- data_clean %>%
+  mutate(
+    income_ordinal = case_when(
+      income == "No income" ~ 0,
+      income == "Under $15,000" ~ 1,
+      income == "$15,000 - $24,999" ~ 2,
+      income == "$25,000 - $34,999" ~ 3,
+      income == "$35,000 - $49,999" ~ 4,
+      income == "$50,000 - $74,999" ~ 5,
+      income == "$75,000 - $99,999" ~ 6,
+      income == "$100,000 - $149,999" ~ 7,
+      income == "$150,000 - $200,000" ~ 8,
+      income == "$200,000 - $299,999" ~ 9,
+      income == "$300,000 - $500,000" ~ 10,
+      income == "Over $500,000" ~ 11,
+      TRUE ~ NA_real_
+    )
+  )
+
+dat_cc <- data_clean %>%
+  filter(!is.na(home_displacement), !is.na(income_ordinal), !is.na(days_in_office))
+
+lm(app_crowd_platform_n ~ home_displacement, data = dat_cc) %>% summary()
+lm(app_crowd_platform_n ~ home_displacement + income_ordinal, data = dat_cc) %>% summary()
+lm(app_crowd_platform_n ~ home_displacement + days_in_office, data = dat_cc) %>% summary()
+
+lm(app_crowd_train_n ~ home_displacement, data = dat_cc) %>% summary()
+lm(app_crowd_train_n ~ home_displacement + income_ordinal, data = dat_cc) %>% summary()
+lm(app_crowd_train_n ~ home_displacement + days_in_office, data = dat_cc) %>% summary()
+
+lm(app_crowd_car_n ~ home_displacement, data = dat_cc) %>% summary()
+lm(app_crowd_car_n ~ home_displacement + income_ordinal, data = dat_cc) %>% summary()
+lm(app_crowd_car_n ~ home_displacement + days_in_office, data = dat_cc) %>% summary()
+```
+
+```{r}
+cor(dat_cc$income_ordinal, dat_cc$days_in_office, use = "complete.obs")
+
+lm(app_crowd_train_n ~ home_displacement + income_ordinal + days_in_office, data = dat_cc) %>% summary()
+```
+
+The patience variable measures behavioral intention in a specific hypothetical scenario (would you wait for the next train?). The app variables measure perceived utility of information more abstractly (would knowing crowding levels change your behavior?). High friction people are equally willing to wait when directly asked about a specific scenario. But they perceive crowding information as less useful because in their experience, knowing the train is crowded doesn't give them an alternative. The information is less actionable for them structurally even if their behavioral intentions are similar.
+
+Arguably - for policy - information systems like app alerts and station boards will reach a receptive audience broadly, but their utility will be perceived as lower in communities where transit alternatives are most constrained.
+
+Importantly, this friction coefficient is almost entirely explained by income and flexibility of working arrangements. People who go into the office more rate crowding information as less impactful (possibly because frequent commuters have already adapted their behavior and feel less able to change it). The friction effect we saw in the un-adjusted regressions was confounded by income such that wealthier people live in lower friction areas AND rate information as more useful.
+
+In sum, the perceived utility of crowding information is significantly predicted by socioeconomic position, and structural transit access is deeply confounded with that.
+
+```{r}
+#| echo: false
+# Now run controlled regressions
+lm(app_crowd_train_n ~ home_displacement + income_ordinal + days_in_office, 
+   data = data_clean) %>% summary()
+
+lm(app_crowd_platform_n ~ home_displacement + income_ordinal + days_in_office, 
+   data = data_clean) %>% summary()
+
+lm(app_crowd_car_n ~ home_displacement + income_ordinal + days_in_office, 
+   data = data_clean) %>% summary()
+```
+
+```{r}
+cor(dat_cc$home_displacement, dat_cc$income_ordinal)
+```
+
+Looking further we can explore the use of rideshare as a journey substitutions in light of transit friction and across health risks.
+
+```{r}
+#| echo: false
+data_clean <- data_clean %>%
+  mutate(
+    uber_busy = if_else(uber_v_busySubway == "uber_29", 1, 0),
+    uber_empty = if_else(uber_v_emptySubway == "uber_29", 1, 0),
+    flu_uber_busy = if_else(flu_uber_v_busySubway == "flu_uber_29", 1, 0),
+    flu_uber_empty = if_else(flu_uber_v_emptySubway == "flu_uber_29", 1, 0)
+  )
+
+data_clean %>%
+  summarise(
+    pct_uber_busy = mean(uber_busy, na.rm = TRUE) * 100,
+    pct_uber_empty = mean(uber_empty, na.rm = TRUE) * 100,
+    pct_flu_uber_busy = mean(flu_uber_busy, na.rm = TRUE) * 100,
+    pct_flu_uber_empty = mean(flu_uber_empty, na.rm = TRUE) * 100
+  )
+```
+
+```{r}
+#| echo: false
+condition_friction_plot <- data_clean %>%
+  filter(!is.na(home_displacement)) %>%
+  mutate(friction_quartile = factor(ntile(home_displacement, 4),
+    labels = c("Q1 Low friction", "Q2", "Q3", "Q4 High friction"))) %>%
+  group_by(friction_quartile) %>%
+  summarise(
+    Normal_busy = mean(uber_busy, na.rm = TRUE) * 100,
+    Normal_empty = mean(uber_empty, na.rm = TRUE) * 100,
+    Flu_busy = mean(flu_uber_busy, na.rm = TRUE) * 100,
+    Flu_empty = mean(flu_uber_empty, na.rm = TRUE) * 100
+  ) %>%
+  pivot_longer(-friction_quartile, names_to = "condition", values_to = "pct_uber") %>%
+  mutate(condition = factor(condition, levels = c("Normal_empty", "Normal_busy", "Flu_empty", "Flu_busy"))) %>%
+  ggplot(aes(x = condition, y = pct_uber, color = friction_quartile, group = friction_quartile)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  scale_color_brewer(palette = "Reds") +
+  labs(
+    #title = "Uber substitution by condition and transit friction quartile",
+    x = "Condition",
+    y = "% choosing Rideshare",
+    color = "Friction quartile"
+  ) +
+  theme_minimal(); condition_friction_plot 
+```
+
+```{r}
+combined_plot <- (friction_map) & theme(text = element_text(family = "serif")); combined_plot
+
+ggsave("figure_5_supps.png", 
+       combined_plot, 
+       dpi = 300, 
+       width = 8, 
+       height = 6, 
+       units = "in")
+```
+
+Low friction (wealth confounded, much like driving) most likely to use Uber subsitituions). Highest friction show relatively high Uber use (because they have little other choice?) but their slope is flatter than others - perhaps because of financial constraints? Under pandemic conditions, the people with the least transit flexibility also show the least Uber substitution, potentially because they can't afford it either.
+
+Explore that statistically:
+
+```{r}
+#| echo: false
+# Logistic regressions for flu/COVID Uber substitution
+# Busy subway under flu/COVID
+flu_busy_model <- glm(flu_uber_busy ~ home_displacement + income_ordinal + days_in_office,
+                      data = data_clean, family = binomial)
+
+# Empty subway under flu/COVID  
+flu_empty_model <- glm(flu_uber_empty ~ home_displacement + income_ordinal + days_in_office,
+                       data = data_clean, family = binomial)
+
+summary(flu_busy_model)
+summary(flu_empty_model)
+```
+
+During flu and COVID surges, when subway crowding represents elevated infection risk rather than mere discomfort, high friction commuters show significantly reduced willingness to substitute to rideshare both under high exposure conditions and lower but present exposure conditions, controlling for income and commute frequency. Given that Rideshare availability is geographically uniform and high friction areas in this sample are not associated with higher car ownership, this effect most likely reflects residual affordability constraints insufficiently captured by our categorical income measure suggesting that the populations least able to avoid infection risk on transit are also the least able to pay to avoid it.
+
+# 4.0 Demographic cross-tabs
+
+```{r}
+# Demographics by patience group
+data_clean %>%
+  filter(!is.na(patience_group)) %>%
+  group_by(patience_group) %>%
+  summarise(
+    n = n(),
+    mean_age = mean(age, na.rm = TRUE),
+    pct_female = mean(gender == "Woman", na.rm = TRUE) * 100,
+    mean_income = mean(income_ordinal, na.rm = TRUE),
+    mean_days_office = mean(days_in_office, na.rm = TRUE)
+  )
+
+# Chi-square for income
+chisq.test(table(data_clean$patience_group, data_clean$income_ordinal))
+
+# ANOVA for continuous vars
+aov(income_ordinal ~ patience_group, data = data_clean) %>% summary()
+aov(age ~ patience_group, data = data_clean) %>% summary()
+aov(days_in_office ~ patience_group, data = data_clean) %>% summary()
+```
+
+Post-hocs:
+
+```{r}
+# Post-hoc for age
+TukeyHSD(aov(age ~ patience_group, data = data_clean))
+
+# Post-hoc for days in office
+TukeyHSD(aov(days_in_office ~ patience_group, data = data_clean))
+
+# And the group means to understand direction
+data_clean %>%
+  filter(!is.na(patience_group)) %>%
+  group_by(patience_group) %>%
+  summarise(
+    mean_age = mean(age, na.rm = TRUE),
+    mean_days = mean(days_in_office, na.rm = TRUE),
+    mean_income = mean(income_ordinal, na.rm = TRUE),
+    n = n()
+  )
+```
